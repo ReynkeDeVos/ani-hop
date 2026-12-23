@@ -603,7 +603,7 @@ pub fn setup() -> std::io::Result<()> {
     let _ = ALIVE.set(lock);
     clear_leftovers(&probe_dir());
     prune_covers(&cache_dir().join("covers"), SystemTime::now());
-    for p in files_in(&run) {
+    for p in fs::read_dir(&run)?.flatten().map(|e| e.path()) {
         let pid = p.file_stem().unwrap_or_default().to_string_lossy();
         if p.extension().is_some_and(|x| x == "lock") && !running(&pid) {
             let _ = fs::remove_file(&p);
@@ -1233,8 +1233,9 @@ pub fn delete_show(dir: &Path) -> std::io::Result<()> {
 /// starting may not have written anything yet).
 pub fn drop_if_empty(dir: &Path) -> std::io::Result<()> {
     edit_index(|all| {
-        // which it only is once nothing's left in it
+        let empty = fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
         if all.contains_key(dir)
+            && empty
             && let Some(_alone) = unheld(dir)
             && fs::remove_dir(dir).is_ok()
         {
@@ -1267,9 +1268,9 @@ fn half_pieces(dir: &Path, ep: &str) -> Vec<PathBuf> {
 
 /// What downloads of `eps` that didn't finish left in `dir`.
 pub fn parts(dir: &Path, eps: &[String]) -> Vec<PathBuf> {
-    let done = |ep: &str| episode_in(dir, ep).is_some();
+    let done: Vec<String> = local_episodes(dir).into_iter().map(|e| e.0).collect();
     episode_files(dir)
-        .filter(|(_, ep, finished)| !finished && eps.contains(ep) && !done(ep))
+        .filter(|(_, ep, finished)| !finished && eps.contains(ep) && !done.contains(ep))
         .map(|(path, ..)| path)
         .collect()
 }

@@ -328,12 +328,14 @@ fn config_leaves_hwdec(mpv: &dyn Fn() -> Command) -> bool {
         }
         let builtin = ask(&["--no-config", "--profile=help"])?;
         let builtin = profiles(&builtin);
+        if builtin.is_empty() {
+            return None;
+        }
         let mut own = profiles(&said).into_iter().filter(|p| !builtin.contains(p));
-        let leaves = own.all(|p| {
+        Some(own.all(|p| {
             let shown = ask(&[&format!("--show-profile={p}")]);
             shown.is_some_and(|s| s.starts_with("Profile ") && !profile_may_set_hwdec(&s))
-        });
-        Some(leaves && !builtin.is_empty())
+        }))
     };
     leaves().unwrap_or(false)
 }
