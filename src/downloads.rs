@@ -8,6 +8,7 @@
 
 use crate::ani;
 use crate::anilist::Media;
+use crate::prefs::{Prefs, dub};
 use crate::progress::{Parts, Progress};
 use crate::source::{Lookup, Source};
 use serde::{Deserialize, Serialize};
@@ -74,9 +75,7 @@ impl Job {
     fn number(&mut self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.id = NEXT.fetch_add(1, Ordering::Relaxed);
-        (self.dub).get_or_insert_with(|| {
-            crate::prefs::dub(crate::prefs::audio_from_disk(Some(self.media.id)))
-        });
+        (self.dub).get_or_insert_with(|| dub(Prefs::disk().audio(Some(self.media.id))));
         if let Some(src) = &self.source {
             self.lookup = Lookup::Check(src.clone());
         }
@@ -106,6 +105,13 @@ pub struct Snapshot {
     /// counts as one
     pub pending: usize,
     pub paused: bool,
+}
+
+impl Snapshot {
+    /// Episodes on their way: none while it's paused.
+    pub fn going(&self) -> usize {
+        if self.paused { 0 } else { self.pending }
+    }
 }
 
 /// Where downloads come from: ani-cli, or a stand-in in tests.
@@ -170,6 +176,20 @@ struct State {
     quit: bool,
 }
 
+impl State {
+    /// Whether job `id` still has episode `ep` to download: not just any job of its show, as
+    /// stopped and queued again is another one, with its own audio.
+    fn has(&self, id: u64, ep: &str) -> bool {
+        self.jobs.iter().any(|j| j.id == id && j.has(ep))
+    }
+
+    fn end_running(&mut self) {
+        if let Some(r) = self.running.take() {
+            ani::end(r.pid);
+        }
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     /// the queue files of every ani-hop, and their locks
@@ -230,10 +250,7 @@ impl Queue {
         st.jobs
             .retain(|j| j.eps.as_ref().is_none_or(|e| !e.is_empty()));
         let res = match st.jobs.is_empty() {
-            true => fs::remove_file(self.file()).or_else(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => Ok(()),
-                _ => Err(e),
-            }),
+            true => ani::remove(&self.file()),
             false => ani::write_json(&self.file(), &st.jobs),
         };
         res.map_err(|e| format!("can't save the download queue: {e}"))
@@ -306,11 +323,11 @@ impl Queue {
         }
         // stopping still happens when the queue can't be saved; the next start may ask about it
         let saved = self.save(&mut st);
-        let running = (st.running.as_ref()).and_then(|r| (r.dir == dir).then(|| r.ep.clone()));
-        if running.as_ref().is_some_and(|e| eps.contains(e))
-            && let Some(r) = st.running.take()
-        {
-            ani::end(r.pid);
+        let running = (st.running.as_ref())
+            .filter(|r| r.dir == dir && eps.contains(&r.ep))
+            .map(|r| r.ep.clone());
+        if running.is_some() {
+            st.end_running();
         }
         st.now.take_if(|n| n.id == m.id && eps.contains(&n.ep));
         let waiting: Vec<String> = (eps.iter())
@@ -334,9 +351,7 @@ impl Queue {
             return false;
         }
         st.paused = true;
-        if let Some(r) = st.running.take() {
-            ani::end(r.pid);
-        }
+        st.end_running();
         true
     }
 
@@ -352,32 +367,25 @@ impl Queue {
     pub fn quit(&self) {
         let mut st = self.lock();
         st.quit = true;
-        if let Some(r) = st.running.take() {
-            ani::end(r.pid);
-        }
+        st.end_running();
     }
 
-    fn queue_files(&self) -> Vec<PathBuf> {
-        let Ok(dir) = fs::read_dir(&self.0.dir) else {
-            return Vec::new();
+    /// The queue files of the ani-hops still running besides this one, or of those that are gone.
+    fn queue_files(&self, running: bool) -> Vec<PathBuf> {
+        let alive = |file: &Path| {
+            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+            name != self.0.name.as_str() && ani::running(&name)
         };
-        (dir.flatten().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        ani::files_in(&self.0.dir)
+            .filter(|p| p.extension().is_some_and(|x| x == "json") && alive(p) == running)
             .collect()
-    }
-
-    /// Whose a queue file is, and whether that ani-hop is still running.
-    fn alive(&self, file: &Path) -> (bool, bool) {
-        let name = file.file_stem().unwrap_or_default().to_string_lossy();
-        let mine = name == self.0.name.as_str();
-        (mine, !mine && ani::running(&name))
     }
 
     /// Queues of ani-hops that are gone, as at the start: our own name can only be a leftover
     /// then too.
     pub fn leftovers(&self) -> (Vec<Job>, Vec<PathBuf>) {
         let (mut jobs, mut files) = (Vec::new(), Vec::new());
-        for f in self.gone() {
+        for f in self.queue_files(false) {
             if let Ok(read) = read_queue(&f) {
                 jobs.extend(read);
                 files.push(f);
@@ -389,22 +397,16 @@ impl Queue {
     /// Queues of ani-hops that are gone that can't be read: they stay, for the user to look
     /// at, as what they hold is lost once they're gone.
     pub fn unreadable(&self) -> Vec<PathBuf> {
-        let mut files = self.gone();
+        let mut files = self.queue_files(false);
         files.retain(|f| read_queue(f).is_err());
-        files
-    }
-
-    fn gone(&self) -> Vec<PathBuf> {
-        let mut files = self.queue_files();
-        files.retain(|f| !self.alive(f).1);
         files
     }
 
     /// Episodes per show other running ani-hops have queued.
     pub fn elsewhere(&self) -> HashMap<u64, Vec<String>> {
         let mut all: HashMap<u64, Vec<String>> = HashMap::new();
-        for f in self.queue_files().iter().filter(|f| self.alive(f).1) {
-            for j in read_queue(f).unwrap_or_default() {
+        for f in self.queue_files(true) {
+            for j in read_queue(&f).unwrap_or_default() {
                 all.entry(j.media.id)
                     .or_default()
                     .extend(j.eps.unwrap_or_default());
@@ -415,10 +417,7 @@ impl Queue {
 
     /// Another ani-hop may be answering about the same leftovers: one at a time.
     fn claiming(&self) -> Option<fs::File> {
-        fs::create_dir_all(&self.0.dir).ok()?;
-        let lock = fs::File::create(self.0.dir.join("claim.lock")).ok()?;
-        lock.lock().ok()?;
-        Some(lock)
+        ani::lock_beside(&self.0.dir.join("claim")).ok()
     }
 
     /// Takes over leftover queues: their jobs are saved in this one's queue before their
@@ -544,7 +543,6 @@ impl Queue {
             }
             let _ = self.save(&mut st);
         }
-        let dub = job.dub.unwrap_or_default();
         loop {
             let next = {
                 let st = self.lock();
@@ -556,48 +554,45 @@ impl Queue {
             };
             let label = format!("{} E{ep}", m.name());
             // held until what a stopped one got is deleted: another ani-hop may start it then
-            let (res, _claim) = self.fetch_one(&job, &src, &ep, dub, &label);
+            let mut claim = None;
+            let res = self.fetch(&job, &src, &ep, &label, &mut claim);
             let mut st = self.lock();
+            st.preparing = None;
             if res.is_err() && st.quit {
                 return false;
             }
-            // this job's, not just queued: stopped and queued again is another job, with its
-            // audio
-            let mine = |st: &State| (st.jobs.iter()).any(|j| j.id == job.id && j.has(&ep));
+            // gone from the job: stopped (and maybe queued again since, which stays)
+            let had = st.has(job.id, &ep);
             // paused, and maybe resumed already: it stays first, to go on from what it got
-            if res.as_ref().is_err_and(|e| e == STOPPED) && mine(&st) {
+            if had && res.as_ref().is_err_and(|e| e == STOPPED) {
                 match st.paused {
                     true => return true,
                     false => continue,
                 }
             }
             st.now.take_if(|n| n.id == m.id && n.ep == ep);
-            // gone from the job already: stopped (and maybe queued again since, which stays)
-            let had = mine(&st);
-            // offline: it stays queued, keeping what it got, and downloads wait as after a pause
-            if had && res.as_ref().is_err_and(|e| ani::unreachable(e)) {
+            // it stays queued, keeping what it got, and downloads wait as after a pause
+            let offline = had && res.as_ref().is_err_and(|e| ani::unreachable(e));
+            if offline {
                 st.paused = true;
-                drop(st);
-                drop(_claim);
-                done(label, res);
-                return true;
-            }
-            // done with it, also where another job of the show has it
-            for j in st.jobs.iter_mut().filter(|j| had && j.media.id == m.id) {
-                if let Some(e) = &mut j.eps {
-                    e.retain(|x| *x != ep);
+            } else {
+                // done with it, also where another job of the show has it
+                for j in st.jobs.iter_mut().filter(|j| had && j.media.id == m.id) {
+                    if let Some(e) = &mut j.eps {
+                        e.retain(|x| *x != ep);
+                    }
                 }
+                let _ = self.save(&mut st);
             }
-            let _ = self.save(&mut st);
             drop(st);
-            match (had, _claim) {
-                (true, claim) => {
-                    drop(claim);
-                    done(label, res);
-                }
-                (false, Some(claim)) => claim.discard(),
-                // it never started: nothing of it here is this ani-hop's
-                (false, None) => {}
+            if had {
+                drop(claim);
+                done(label, res);
+            } else if let Some(claim) = claim {
+                claim.discard();
+            } // else it never started: nothing of it here is this ani-hop's
+            if offline {
+                return true;
             }
         }
     }
@@ -605,31 +600,16 @@ impl Queue {
     /// Downloads one episode. It starts under the lock stopping and pausing take, after
     /// checking it's still wanted, so neither is ever missed. What touches the disk happens
     /// outside that lock, as the disk may be asleep and the screens read the queue every frame.
-    /// Also the episode's claim, if it got that far.
-    fn fetch_one(
-        &self,
-        job: &Job,
-        src: &Source,
-        ep: &str,
-        dub: bool,
-        label: &str,
-    ) -> (Result<(), String>, Option<EpisodeLock>) {
-        let mut claim = None;
-        let res = self.fetch(job, src, ep, dub, label, &mut claim);
-        self.lock().preparing = None;
-        (res, claim)
-    }
-
+    /// `claim` gets the episode's claim, if it gets that far.
     fn fetch(
         &self,
         job: &Job,
         src: &Source,
         ep: &str,
-        dub: bool,
         label: &str,
         claim: &mut Option<EpisodeLock>,
     ) -> Result<(), String> {
-        let m = &job.media;
+        let (m, dub) = (&job.media, job.dub.unwrap_or_default());
         let now = |text: &str, resumes| Now {
             id: m.id,
             ep: ep.to_string(),
@@ -637,9 +617,7 @@ impl Queue {
             text: text.into(),
             resumes,
         };
-        let wanted = |st: &State| {
-            !st.quit && !st.paused && (st.jobs.iter()).any(|j| j.id == job.id && j.has(ep))
-        };
+        let wanted = |st: &State| !st.quit && !st.paused && st.has(job.id, ep);
         {
             let mut st = self.lock();
             if !wanted(&st) {
@@ -653,7 +631,7 @@ impl Queue {
         let held = self.acquire(m, ep)?;
         let dir = held.dir.clone();
         *claim = Some(held);
-        if ani::local_episodes(&dir).iter().any(|(e, _)| e == ep) {
+        if ani::episode_in(&dir, ep).is_some() {
             return Ok(()); // yt-dlp wouldn't replace it, so it stays the audio it was
         }
         ani::drop_half_pieces(&dir, ep);
@@ -677,7 +655,7 @@ impl Queue {
             if let Some((text, resumes)) = lines.read(l) {
                 let mut st = self.lock();
                 // a stopped episode's last lines may still come in
-                if (st.jobs.iter()).any(|j| j.id == job.id && j.has(ep)) {
+                if st.has(job.id, ep) {
                     st.now = Some(now(&text, resumes));
                 }
             }
@@ -791,10 +769,7 @@ impl EpisodeLock {
 
 impl Drop for EpisodeLock {
     fn drop(&mut self) {
-        if ani::local_episodes(&self.dir)
-            .iter()
-            .any(|(e, _)| *e == self.ep)
-        {
+        if ani::episode_in(&self.dir, &self.ep).is_some() {
             let _ = fs::remove_file(&self.path);
         }
         // not just by closing, as a process being started may have a copy of the file; and
@@ -806,11 +781,7 @@ impl Drop for EpisodeLock {
 /// A queue file's jobs. One that can't be read says so: passing for an empty one, it would be
 /// deleted with what it holds. None there is an empty one.
 fn read_queue(path: &Path) -> Result<Vec<Job>, String> {
-    match fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
-    }
+    ani::try_read_json(path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

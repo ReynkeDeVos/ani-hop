@@ -175,11 +175,8 @@ impl<'a> Progress<'a> {
                 Some(last) if before <= last.1 => last.1 = last.1.max(before + n),
                 _ => spans.push((before + 1, before + n)),
             }
-            if self
-                .saving(p, 0, stays(self.known(p)))
-                .list_move()
-                .is_some()
-            {
+            let mark = self.saving(p, 0, stays(self.known(p)));
+            if mark.list_move().is_some() {
                 moved.push(if p.id == self.show.id {
                     "it"
                 } else {
@@ -188,12 +185,12 @@ impl<'a> Progress<'a> {
             }
         }
         let spans: Vec<String> = spans.iter().map(|(a, b)| span(*a, *b)).collect();
-        match moved.as_slice() {
-            [] => format!("Unmarks {}.", spans.join(" and ")),
-            who => format!(
-                "Unmarks {} and moves {} to Watching.",
-                spans.join(" and "),
-                who.join(" and ")
+        let spans = spans.join(" and ");
+        match moved.is_empty() {
+            true => format!("Unmarks {spans}."),
+            false => format!(
+                "Unmarks {spans} and moves {} to Watching.",
+                moved.join(" and ")
             ),
         }
     }
@@ -249,22 +246,17 @@ impl Mark {
 
     /// What Save saves: "3/12", "1/10 to Part 2".
     pub fn hint(&self) -> String {
-        let total = self.entry.episodes.map_or("?".into(), |t| t.to_string());
+        let count = format!("{}/{}", self.to, self.entry.total());
         match self.part.as_str() {
-            "" => format!("{}/{total}", self.to),
-            part => format!("{}/{total} to {part}", self.to),
+            "" => count,
+            part => format!("{count} to {part}"),
         }
     }
 
     /// The list the entry moves to, if it does.
     fn list_move(&self) -> Option<String> {
         let to = crate::list_label(self.status);
-        match self
-            .entry
-            .media_list_entry
-            .as_ref()
-            .map(|e| e.status.as_str())
-        {
+        match (self.entry.media_list_entry.as_ref()).map(|e| e.status.as_str()) {
             Some(s) if s == self.status => None,
             Some(_) => Some(format!("moves it to {to}")),
             None => Some(format!("adds it to {to}")),

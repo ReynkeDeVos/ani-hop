@@ -28,7 +28,7 @@ use lists::{Feed, List};
 use menu::{Act, Item, Menu};
 use parts::{Answer, PartKnowledge};
 use playback::{AfterEpisode, Ended, Playback, Start};
-use prefs::{Prefs, Toggle};
+use prefs::{Prefs, Toggle, on_off};
 use preview::Preview;
 use progress::{Mark, Parts, Progress};
 use ratatui::crossterm::event::{
@@ -48,7 +48,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const PIN_REDIRECT: &str = "https://anilist.co/api/v2/oauth/pin";
 /// How long enter on the Continue row waits to hear which episode is next, before it plays what
@@ -354,6 +354,7 @@ fn main() -> std::io::Result<()> {
     // no options beyond these, everything else happens in the UI
     let usage =
         "Usage: ani-hop [--version | --help]\nStarts the terminal UI, everything happens in there.";
+    let arg = |n| std::env::args().nth(n).unwrap_or_default();
     match std::env::args().nth(1).as_deref() {
         None => {}
         Some("-V" | "--version") => {
@@ -366,21 +367,15 @@ fn main() -> std::io::Result<()> {
         }
         // what ani-cli's stand-in for ani-skip runs, not one for people
         Some("--skip-flags") => {
-            let arg = |n| std::env::args().nth(n).unwrap_or_default();
-            println!(
-                "{}",
-                skip::flags_for_ani_cli(&arg(2), &arg(3), arg(4) == "later")
-            );
+            let flags = skip::flags_for_ani_cli(&arg(2), &arg(3), arg(4) == "later");
+            println!("{flags}");
             return Ok(());
         }
         // what ani-hop's mpv script runs: mal, episode, then yes or no for dub, last and jump
         Some("--skip-json") => {
-            let arg = |n| std::env::args().nth(n).unwrap_or_default();
             let yes = |n| arg(n) == "yes";
-            println!(
-                "{}",
-                skip::json_for_script(&arg(2), &arg(3), yes(4), yes(5), yes(6))
-            );
+            let json = skip::json_for_script(&arg(2), &arg(3), yes(4), yes(5), yes(6));
+            println!("{json}");
             return Ok(());
         }
         Some(arg) => {
@@ -481,9 +476,7 @@ fn main() -> std::io::Result<()> {
 fn newer_release(repo: &str, file: &str, installed: &str) -> Option<String> {
     let seen = ani::cache_dir().join(file);
     let day = Duration::from_secs(24 * 60 * 60);
-    let fresh = fs::metadata(&seen)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < day));
+    let fresh = ani::age(&seen, SystemTime::now()).is_some_and(|age| age < day);
     let tag = match fresh {
         true => fs::read_to_string(&seen).ok()?,
         false => {
@@ -537,10 +530,9 @@ fn parse_token(input: &str) -> String {
 }
 
 fn open_url(url: &str) {
-    let open = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
+    let open = match cfg!(target_os = "macos") {
+        true => "open",
+        false => "xdg-open",
     };
     let _ = Command::new(open)
         .arg(url)
@@ -555,24 +547,15 @@ fn load_episodes(m: &Media) -> HashMap<String, EpInfo> {
     let path = ani::cache_dir()
         .join("episodes")
         .join(format!("{}.json", m.id));
-    let days = if m.status.as_deref() == Some("FINISHED") {
-        30
-    } else {
-        1
-    };
-    let age = fs::metadata(&path).and_then(|md| md.modified()).ok();
-    let age = age.and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
+    let days = if m.finished() { 30 } else { 1 };
+    let age = ani::age(&path, SystemTime::now());
+    let fresh = age.is_some_and(|age| age.as_secs() < days * 86_400);
+    // one from before air dates, seasons or ratings fetches again, but still stands in when
+    // that fails
+    let whole = |e: &EpInfo| e.aired.is_some() && e.season.is_some() && e.rating.is_some();
     let cached: Option<HashMap<String, EpInfo>> = ani::read_json(&path);
     match cached {
-        // one from before air dates, seasons or ratings fetches again, but still stands in when that fails
-        Some(eps)
-            if age.as_secs() < days * 86_400
-                && eps
-                    .values()
-                    .all(|e| e.aired.is_some() && e.season.is_some() && e.rating.is_some()) =>
-        {
-            eps
-        }
+        Some(eps) if fresh && eps.values().all(whole) => eps,
         cached => match anilist::episodes(m.id) {
             Ok(eps) => {
                 let _ = ani::write_json(&path, &eps);
@@ -707,8 +690,7 @@ impl App {
             app.toast(format!("Can't read a download queue · kept {file}"), true);
         }
         if app.client.token.is_some() {
-            let c = app.client.clone();
-            app.spawn(move || Msg::Viewer(c.token.clone(), c.viewer()));
+            app.check_login();
         }
         app.spawn(|| {
             let new = newer_release(
@@ -755,14 +737,21 @@ impl App {
     /// Logs out, once what's saved of the login is gone: a token left behind would log back in
     /// at the next start. What couldn't go, if anything.
     fn log_out(&mut self) -> Result<(), PathBuf> {
-        let gone = |path: PathBuf| match fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(path),
-            _ => Ok(()),
-        };
-        gone(token_path())?;
-        gone(user_path())?;
+        for path in [token_path(), user_path()] {
+            ani::remove(&path).map_err(|_| path)?;
+        }
         self.set_login(None);
         Ok(())
+    }
+
+    /// Asks AniList who's logged in.
+    fn check_login(&self) {
+        let c = self.client.clone();
+        self.spawn(move || Msg::Viewer(c.token.clone(), c.viewer()));
+    }
+
+    fn user_id(&self) -> Option<u64> {
+        self.user.as_ref().map(|u| u.0)
     }
 
     fn set_login(&mut self, token: Option<String>) {
@@ -784,16 +773,16 @@ impl App {
     /// is there from the first frame, and asks AniList how things stand now: also right after
     /// a read, which may have been a list's, whose answer the show played last doesn't have.
     fn read_continue(&mut self) {
-        let Some(user) = self.user.as_ref().map(|u| u.0) else {
+        let Some(user) = self.user_id() else {
             return;
         };
         self.last_played = ani::read_json(&last_played_path(user));
         let cache = lists::cache(&format!("{user}-CURRENT"));
-        let (list, _) = List::open(Feed::Whole, Some(cache), std::time::SystemTime::now());
+        let (list, _) = List::open(Feed::Whole, Some(cache), SystemTime::now());
         self.watching = Some(list);
         self.reading_watching = true;
-        let (c, stamp, ask) = (self.client.clone(), self.entries.stamp(), lists::Ask::now());
-        self.spawn(move || Msg::Watching(user, stamp, c.list(user, "CURRENT"), ask));
+        let ask = lists::Ask::now();
+        self.ask(move |c, stamp| Msg::Watching(user, stamp, c.list(user, "CURRENT"), ask));
         // it may go on into one, which is how it still has an episode to go on to
         if let Some(m) = self.last_played.clone() {
             self.want_parts(&m);
@@ -803,7 +792,7 @@ impl App {
     /// `m` played: the Continue row goes on with it from now on, also at the next start. Only
     /// a show AniList keeps progress of: others would say episode 1 whatever was watched.
     fn played(&mut self, mut m: Media) {
-        let Some(user) = self.user.as_ref().filter(|_| m.on_anilist()).map(|u| u.0) else {
+        let Some(user) = self.user_id().filter(|_| m.on_anilist()) else {
             return;
         };
         m.media_list_entry = self.entries.entry(&m).cloned();
@@ -816,7 +805,7 @@ impl App {
     /// Changes this login's file of the show played last, while that's still `id`: what another
     /// ani-hop played since is what counts at the next start then.
     fn edit_last_played(&self, id: u64, to: Option<&Media>) {
-        if let Some(user) = self.user.as_ref().map(|u| u.0) {
+        if let Some(user) = self.user_id() {
             let _ = ani::edit_json(&last_played_path(user), |saved: &mut Option<Media>| {
                 if saved.as_ref().is_some_and(|m| m.id == id) {
                     *saved = to.cloned();
@@ -839,11 +828,15 @@ impl App {
         }
     }
 
+    /// The shows on Watching, as last read.
+    fn watching_shows(&self) -> impl Iterator<Item = &Media> {
+        self.watching.iter().flat_map(|l| &l.shows)
+    }
+
     /// Watching's answer, asked at `stamp`, doesn't have `m`, which was on it as far as anyone
     /// knew: another device moved it on, to where is for AniList to say.
     fn left_watching(&self, m: &Media, stamp: Stamp) -> bool {
-        let shows = self.watching.iter().flat_map(|l| &l.shows);
-        !(shows.into_iter()).any(|s| s.id == m.id)
+        !self.watching_shows().any(|s| s.id == m.id)
             && !self.entries.newer_than(m, stamp)
             && self.entries.entry(m).is_some_and(|e| e.status == "CURRENT")
     }
@@ -854,16 +847,14 @@ impl App {
         let status = |m: &Media| self.entries.entry(m).map(|e| e.status.clone());
         let last = (self.last_played.iter())
             .filter(|m| !matches!(status(m).as_deref(), Some("PAUSED" | "DROPPED")));
-        let watching = (self.watching.iter().flat_map(|l| &l.shows))
-            .filter(|m| status(m).as_deref() == Some("CURRENT"));
+        let watching = (self.watching_shows()).filter(|m| status(m).as_deref() == Some("CURRENT"));
         (last.chain(watching)).find_map(|m| self.progress(m).next_out().map(|ep| (m, ep)))
     }
 
     /// The show on the Continue row with this `key`, whatever would go there by now.
     pub fn on_continue_row(&self, key: &str) -> Option<&Media> {
         let id = key.strip_prefix("continue:")?;
-        let watching = self.watching.iter().flat_map(|l| &l.shows);
-        (self.last_played.iter().chain(watching)).find(|m| m.id.to_string() == id)
+        (self.last_played.iter().chain(self.watching_shows())).find(|m| m.id.to_string() == id)
     }
 
     /// Enter on the Continue row: `m`'s page, and its next episode as enter there plays it.
@@ -888,7 +879,7 @@ impl App {
     /// top of it: what's on screen is theirs then.
     fn continuing_page(&mut self) -> Option<Media> {
         let id = self.continuing?;
-        let top = self.stack.last().unwrap();
+        let top = self.screen();
         match &top.view {
             View::Show(m) if top.id == id => Some(m.clone()),
             _ => {
@@ -934,6 +925,10 @@ impl App {
             .retain(|s| matches!(s.view, View::Main | View::Confirm(Pending::Resume(..))));
     }
 
+    pub fn screen(&self) -> &Screen {
+        self.stack.last().unwrap()
+    }
+
     pub fn top(&mut self) -> &mut Screen {
         self.stack.last_mut().unwrap()
     }
@@ -968,14 +963,22 @@ impl App {
     /// Takes episodes of `m` out of the queue. The one downloading stops, and the worker
     /// deletes what it got of it.
     fn stop(&mut self, m: &Media, eps: &[String]) {
-        let on_disk = self
-            .local
-            .get(&m.id)
-            .map_or_else(Vec::new, ShowScan::on_disk_pairs);
+        let on_disk = self.files(m);
         let src = self.sources.get(m.id);
         if let Err(e) = self.downloads.stop(m, eps, src, &on_disk) {
             self.toast(e, true);
         }
+    }
+
+    /// `m`'s downloaded episodes and their files, as of the last rescan.
+    fn files(&self, m: &Media) -> Vec<(String, PathBuf)> {
+        let scan = self.local.get(&m.id);
+        scan.map_or_else(Vec::new, ShowScan::on_disk_pairs)
+    }
+
+    /// Whether the last rescan found episode `ep` of `m`.
+    fn on_disk(&self, m: &Media, ep: &str) -> bool {
+        self.local.get(&m.id).is_some_and(|s| s.has(ep))
     }
 
     /// Enter on episodes in Downloads: what their state allows (download, stop, delete).
@@ -1000,10 +1003,8 @@ impl App {
             }
             Action::Delete(files) => {
                 let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-                let targets = files
-                    .iter()
-                    .map(|f| DeleteTarget::Episode(f.1.clone()))
-                    .collect();
+                let targets = files.iter().map(|f| DeleteTarget::Episode(f.1.clone()));
+                let targets = targets.collect();
                 let title = format!("Delete {}?", which(&names));
                 self.push(title, View::Confirm(Pending::Delete(targets)));
                 return;
@@ -1060,7 +1061,8 @@ impl App {
 
     /// What enter does on the screen on top, for the footer: none when nothing.
     pub fn enter_verb(&self) -> Option<&'static str> {
-        let screen = self.stack.last().unwrap();
+        let screen = self.screen();
+        let row_key = screen.menu.current().map_or("", |i| &i.key);
         let m = match &screen.view {
             View::Input(input) => {
                 let empty = screen.menu.query.trim().is_empty();
@@ -1076,25 +1078,12 @@ impl App {
             View::Episodes(m, EpMode::Download) => m,
             View::Episodes(_, EpMode::Play) => return Some("play"),
             View::Show(_) => {
-                return Some(
-                    screen
-                        .menu
-                        .current()
-                        .and_then(|i| ShowRow::from_key(&i.key))
-                        .map_or("select", ShowRow::verb),
-                );
+                return Some(ShowRow::from_key(row_key).map_or("select", ShowRow::verb));
             }
-            View::Main
-                if (screen.menu.current()).is_some_and(|i| i.key.starts_with("continue:")) =>
-            {
-                return Some("play");
-            }
+            View::Main if row_key.starts_with("continue:") => return Some("play"),
             _ => return Some("select"),
         };
-        let eps: Vec<String> = (screen.menu.selection().iter())
-            .map(|&i| screen.menu.items[i].key.clone())
-            .collect();
-        self.show_downloads(m).verb(&eps)
+        self.show_downloads(m).verb(&screen.menu.picked())
     }
 
     /// Runs `f` in the background.
@@ -1108,6 +1097,12 @@ impl App {
     fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) {
         let tx = self.tx.clone();
         self.run(move || _ = tx.send(f()));
+    }
+
+    /// Asks AniList something in the background, as of now.
+    fn ask(&self, f: impl FnOnce(Client, Stamp) -> Msg + Send + 'static) {
+        let (c, stamp) = (self.client.clone(), self.entries.stamp());
+        self.spawn(move || f(c, stamp));
     }
 
     /// The show the screens on top are about, for work done ahead of time.
@@ -1155,26 +1150,22 @@ impl App {
         title: &str,
         feed: Feed,
         cache: Option<String>,
-        f: impl FnOnce() -> Result<Vec<Media>, String> + Send + 'static,
+        f: impl FnOnce(Client) -> Result<Vec<Media>, String> + Send + 'static,
     ) {
         let cache = cache.map(|k| lists::cache(&k));
-        let (list, ask) = List::open(feed, cache, std::time::SystemTime::now());
+        let (list, ask) = List::open(feed, cache, SystemTime::now());
         let id = self.push(title, View::Shows(list));
         if let Some(ask) = ask {
-            let stamp = self.entries.stamp();
-            self.spawn(move || Msg::Shows(id, stamp, f(), ask, None));
+            self.ask(move |c, stamp| Msg::Shows(id, stamp, f(c), ask, None));
         }
     }
 
     fn pop(&mut self, n: usize) {
-        self.stack
-            .truncate(self.stack.len().saturating_sub(n).max(1));
+        let left = self.stack.len().saturating_sub(n).max(1);
+        self.stack.truncate(left);
         if let Some((m, w)) = self.parked.take() {
             let page = |s: &Screen| matches!(&s.view, View::Show(x) if x.id == m.id);
-            match (
-                page(self.stack.last().unwrap()),
-                self.stack.iter().any(page),
-            ) {
+            match (page(self.screen()), self.stack.iter().any(page)) {
                 (true, _) => self.fulfill(m, w),
                 (false, true) => self.parked = Some((m, w)),
                 _ => {} // the show was left
@@ -1199,11 +1190,11 @@ impl App {
         {
             list.scanned(shows);
         }
-        let items = self.items(&self.stack.last().unwrap().view);
+        let top = self.screen();
+        let items = self.items(&top.view);
         // a chooser whose action under the cursor went (the episode finished, say), or a pause
         // question about an episode no longer downloading, is stale: back to the list, which
         // shows what changed, rather than another action there
-        let top = self.stack.last().unwrap();
         let stale = match &top.view {
             View::DlChoice(..) => {
                 (top.menu.current()).is_some_and(|c| !items.iter().any(|i| i.key == c.key))
@@ -1239,8 +1230,7 @@ impl App {
         let scan = self.local.get(&m.id);
         let on_disk = scan.map_or_else(Vec::new, |s| s.eps.clone());
         let parts = scan.map_or_else(Vec::new, |s| s.parts.clone());
-        let pairs = scan.map_or_else(Vec::new, ShowScan::on_disk_pairs);
-        let queued = (self.downloads).queued(m, self.sources.get(m.id), &pairs);
+        let queued = (self.downloads).queued(m, self.sources.get(m.id), &self.files(m));
         let elsewhere = self.elsewhere.get(&m.id).cloned().unwrap_or_default();
         let queue = self.downloads.snapshot();
         ShowDownloads::of(m, on_disk, parts, queued, elsewhere, queue)
@@ -1249,12 +1239,9 @@ impl App {
     /// Something on screen changes without input (spinner, progress, fading toast).
     fn animating(&self) -> bool {
         ui::effects_running(self)
-            || self.stack.last().unwrap().loading()
-            || self.downloads.snapshot().pending > 0 && !self.downloads.snapshot().paused
-            || self
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.2.elapsed().as_secs() < 5)
+            || self.screen().loading()
+            || self.downloads.snapshot().going() > 0
+            || (self.toast.as_ref()).is_some_and(|t| t.2.elapsed().as_secs() < 5)
     }
 
     /// Episode titles and summaries, once a session per show, and the sequels the provider
@@ -1276,11 +1263,8 @@ impl App {
     /// AniList, again once it has another, which may change what adds up.
     fn want_parts(&mut self, m: &Media) {
         if let Some(ask) = self.parts.want(m, self.sources.get(m.id)) {
-            let (m, c, stamp) = (m.clone(), self.client.clone(), self.entries.stamp());
-            self.spawn(move || {
-                let parts = c.parts(&m, ask.last);
-                Msg::Parts(m.id, ask.ticket, stamp, parts)
-            });
+            let m = m.clone();
+            self.ask(move |c, stamp| Msg::Parts(m.id, ask.ticket, stamp, c.parts(&m, ask.last)));
         }
     }
 
@@ -1312,28 +1296,24 @@ impl App {
     fn items(&self, view: &View) -> Vec<Item> {
         match view {
             View::Main => {
-                let grouped = |mut it: Item, group: &str| {
-                    it.group = group.to_string();
-                    it
-                };
                 // found by "my list" too
                 let list = |group: &'static str| {
                     move |(s, l): &(&str, &str)| {
-                        let mut it = Item::new(format!("list:{s}"), *l, "");
+                        let mut it = Item::new(format!("list:{s}"), *l, "").in_group(group);
                         it.about = "my list".into();
-                        grouped(it, group)
+                        it
                     }
                 };
                 let mut v = Vec::new();
                 if let Some((m, ep)) = self.to_continue() {
                     let key = format!("continue:{}", m.id);
                     let hint = format!("continue episode {ep}");
-                    let mut it = Item::new(key, format!("▶  {}", m.name()), hint);
+                    // a rule of its own under it: it's what this menu is for
+                    let mut it =
+                        Item::new(key, format!("▶  {}", m.name()), hint).in_group("continue");
                     // all a row has room for beside a title at 80 columns, so no word in the label
                     it.short = format!("ep {ep}");
                     it.about = "continue".into();
-                    // a rule of its own under it: it's what this menu is for
-                    it.group = "continue".into();
                     v.push(it);
                 }
                 // what you're watching goes first; then finding something new
@@ -1341,25 +1321,19 @@ impl App {
                     v.extend(LISTS[..2].iter().map(list("")));
                 }
                 v.push(Item::new("search", "Search…", ""));
-                v.extend([
-                    grouped(
-                        Item::new("browse:TRENDING_DESC", "Trending now", ""),
-                        "Browse",
-                    ),
-                    grouped(Item::new("browse:SCORE_DESC", "Top rated", ""), "Browse"),
-                    grouped(
-                        Item::new("browse:POPULARITY_DESC", "All-time popular", ""),
-                        "Browse",
-                    ),
-                ]);
+                let browse = [
+                    ("browse:TRENDING_DESC", "Trending now"),
+                    ("browse:SCORE_DESC", "Top rated"),
+                    ("browse:POPULARITY_DESC", "All-time popular"),
+                ];
+                v.extend(browse.map(|(key, label)| Item::new(key, label, "").in_group("Browse")));
                 if self.user.is_some() {
                     v.extend(LISTS[2..].iter().map(list("Other lists")));
                 }
                 let local = self.downloaded.as_ref().map_or(0, Vec::len);
-                let shows = if local > 0 {
-                    plural(local, "show")
-                } else {
-                    String::new()
+                let shows = match local {
+                    0 => String::new(),
+                    n => plural(n, "show"),
                 };
                 v.push(Item::new("downloads", "Downloads", shows));
                 // who's logged in is in the header; logging in starts here
@@ -1374,7 +1348,7 @@ impl App {
                 Item::new(
                     "preload",
                     "Preload next episode",
-                    if self.prefs.preload() { "on" } else { "off" },
+                    on_off(self.prefs.preload()),
                 ),
                 self.prefs.toggle_item(Toggle::Ratings, None),
                 self.prefs.audio_item("Default audio…", None),
@@ -1417,15 +1391,13 @@ impl App {
                             let what = m.format.as_deref().filter(|f| *f != "TV");
                             hint.extend(what.map(preview::pretty));
                         }
-                        if let Some(n) =
-                            self.local.get(&m.id).map(|s| s.eps.len()).filter(|n| *n > 0)
-                        {
-                            hint.push(format!("↓ {n}"));
+                        let on_disk = self.local.get(&m.id).map_or(0, |s| s.eps.len());
+                        if on_disk > 0 {
+                            hint.push(format!("↓ {on_disk}"));
                         }
                         let mut seen = String::new();
                         if let Some(e) = self.entries.entry(m) {
-                            let total = m.episodes.map_or("?".into(), |e| e.to_string());
-                            seen = format!("{}/{total}", e.progress);
+                            seen = format!("{}/{}", e.progress, m.total());
                             hint.push(seen.clone());
                         } else if let Some(e) = m.episodes
                             // a movie's one episode goes without saying, when it says it's one
@@ -1435,10 +1407,10 @@ impl App {
                         }
                         let year = m.season_year.or(m.start_date.year);
                         hint.extend(year.map(|y| y.to_string()));
-                        let mut it = Item::new(m.id.to_string(), m.name(), hint.join(" · "));
+                        let mut it = Item::new(m.id.to_string(), m.name(), hint.join(" · "))
+                            .in_group(list.group(i));
                         // found by its other titles too: "attack on titan", "aot"
                         it.about = m.titles().cloned().collect::<Vec<_>>().join(" · ");
-                        it.group = list.group(i).to_string();
                         it.short = seen;
                         it
                     })
@@ -1455,19 +1427,16 @@ impl App {
             View::Show(m) => {
                 let dl = self.show_downloads(m);
                 let src = self.sources.get(m.id);
-                let main_row = |mut it: Item| {
-                    it.group = "main".into();
-                    it
+                let row = |row: ShowRow, label: &str, hint: String| {
+                    Item::new(row.key(), label, hint).in_group("main")
                 };
                 let mut v = Vec::new();
                 if let Some(next) = self.progress(m).next_out() {
                     let verb = if next > 1 { "Continue with" } else { "Play" };
                     let on_disk = (dl.on_disk().iter()).any(|e| ani::ep_num(&e.ep) == next as f64);
-                    v.push(main_row(Item::new(
-                        ShowRow::Next.key(),
-                        format!("▶  {verb} episode {next}"),
-                        if on_disk { "on disk" } else { "" },
-                    )));
+                    let hint = if on_disk { "on disk" } else { "" };
+                    let label = format!("▶  {verb} episode {next}");
+                    v.push(row(ShowRow::Next, &label, hint.into()));
                 }
                 let avail = match src {
                     Some(s) => format!("{} available", s.episodes.len()),
@@ -1475,42 +1444,19 @@ impl App {
                     None if self.upcoming(m) => "not out yet".into(),
                     None => String::new(),
                 };
-                v.push(main_row(Item::new(
-                    ShowRow::Episodes.key(),
-                    "≡  Episodes…",
-                    avail,
-                )));
-                v.push(main_row(Item::new(
-                    ShowRow::Downloads.key(),
-                    "↓  Downloads…",
-                    dl.summary(),
-                )));
+                v.push(row(ShowRow::Episodes, "≡  Episodes…", avail));
+                v.push(row(ShowRow::Downloads, "↓  Downloads…", dl.summary()));
                 if self.user.is_some() && m.on_anilist() {
                     let entry = self.entries.entry(m);
                     let status = entry.map_or("not on list", |e| list_label(&e.status));
-                    v.push(main_row(Item::new(
-                        ShowRow::Status.key(),
-                        "●  List status…",
-                        status,
-                    )));
-                    let total = m.episodes.map_or("?".into(), |t| t.to_string());
-                    let progress = format!("{}/{total}", entry.map_or(0, |e| e.progress));
-                    v.push(main_row(Item::new(
-                        ShowRow::Watched.key(),
-                        "✓  Watched up to…",
-                        progress,
-                    )));
+                    v.push(row(ShowRow::Status, "●  List status…", status.into()));
+                    let progress = format!("{}/{}", entry.map_or(0, |e| e.progress), m.total());
+                    v.push(row(ShowRow::Watched, "✓  Watched up to…", progress));
                 }
-                v.push(main_row(
-                    self.prefs
-                        .for_show(m.id)
-                        .playback_row(ShowRow::Playback.key()),
-                ));
-                v.push(main_row(Item::new(
-                    ShowRow::Source.key(),
-                    "⇄  Change source…",
-                    src.map(|s| s.title.clone()).unwrap_or_default(),
-                )));
+                let playback = self.prefs.for_show(m.id);
+                v.push((playback.playback_row(ShowRow::Playback.key())).in_group("main"));
+                let title = src.map_or(String::new(), |s| s.title.clone());
+                v.push(row(ShowRow::Source, "⇄  Change source…", title));
                 // secondary links sit below an unnamed divider rule (group "")
                 if m.trailer_url().is_some() {
                     v.push(Item::new(ShowRow::Trailer.key(), "▷  Watch trailer", ""));
@@ -1519,10 +1465,7 @@ impl App {
                     v.push(Item::new(ShowRow::AniList.key(), "↗  Open on AniList", ""));
                 }
                 // last, as it comes once AniList says so: no other row moves, and ↑ gets here
-                if matches!(
-                    self.related.get(&m.id),
-                    Some(Related::Links | Related::Walking | Related::Series(_))
-                ) {
+                if !matches!(self.related.get(&m.id), None | Some(Related::Nothing)) {
                     v.push(Item::new(ShowRow::Related.key(), "⇅  Related shows…", ""));
                 }
                 v
@@ -1530,12 +1473,9 @@ impl App {
             View::Episodes(m, mode) => {
                 let dl = self.show_downloads(m);
                 let run = self.progress(m);
-                let listed = self.sources.get(m.id).map_or(&[][..], |s| &s.episodes);
-                let eps = dl.episodes(listed);
-                let seasons = seasons(
-                    eps.iter()
-                        .map(|ep| (self.ep_about(m, ep).and_then(|i| i.season)).unwrap_or(0)),
-                );
+                let eps = dl.episodes(self.sources.episodes(m.id));
+                let season = |ep: &String| self.ep_about(m, ep)?.season;
+                let seasons = seasons(eps.iter().map(|ep| season(ep).unwrap_or(0)));
                 let unwatched_ratings = self.prefs.toggle(Toggle::Ratings, Some(m.id));
                 // what a watched episode is called and about; nothing that spoils the rest
                 let item = |key: &str, ep: &str, hint: String, season: u32| {
@@ -1576,16 +1516,12 @@ impl App {
             View::DlChoice(m, eps) => self.show_downloads(m).choices(eps),
             View::Status(m) => {
                 let cur = self.entries.entry(m).map(|e| e.status.as_str());
-                let mut v: Vec<Item> = LISTS
-                    .iter()
-                    .map(|(s, l)| Item::new(*s, *l, if cur == Some(s) { "current" } else { "" }))
-                    .collect();
+                let hint = |s: &str| if cur == Some(s) { "current" } else { "" };
+                let rows = LISTS.iter().map(|(s, l)| Item::new(*s, *l, hint(s)));
+                let mut v: Vec<Item> = rows.collect();
                 if cur.is_some() {
-                    v.push(Item::new(
-                        "remove",
-                        "Remove from list",
-                        "loses progress and score",
-                    ));
+                    let loses = "loses progress and score";
+                    v.push(Item::new("remove", "Remove from list", loses));
                 }
                 v
             }
@@ -1606,84 +1542,76 @@ impl App {
                     })
                     .collect()
             }
-            View::Playback(m) => vec![
-                self.prefs.audio_item("Audio…", Some(m.id)),
-                self.prefs.toggle_item(Toggle::Skip, Some(m.id)),
-                self.prefs.toggle_item(Toggle::Autoplay, Some(m.id)),
-                self.prefs.toggle_item(Toggle::Ratings, Some(m.id)),
-            ],
+            View::Playback(m) => {
+                let toggles = Toggle::ALL.map(|t| self.prefs.toggle_item(t, Some(m.id)));
+                let audio = self.prefs.audio_item("Audio…", Some(m.id));
+                std::iter::once(audio).chain(toggles).collect()
+            }
             View::Sources(_, _, hits) => hits
                 .iter()
                 .enumerate()
                 .map(|(i, h)| Item::new(i.to_string(), h.clone(), format!("#{}", i + 1)))
                 .collect(),
             View::Bulk(list) => {
-                let local = list
-                    .iter()
-                    .filter(|m| self.local.get(&m.id).is_some_and(|s| !s.eps.is_empty()))
-                    .count();
+                let has_eps = |m: &&Media| self.local.get(&m.id).is_some_and(|s| !s.eps.is_empty());
+                let local = list.iter().filter(has_eps).count();
                 // only what's out downloads; the preview says which isn't
                 let out: Vec<&Media> = list.iter().filter(|m| !self.upcoming(m)).collect();
                 // as the downloader decides: episodes past each show's progress
                 let started = |m: &&Media| self.entries.entry(m).is_some_and(|e| e.progress > 0);
-                let which = if out.iter().any(started) {
-                    "unwatched"
-                } else {
-                    "all"
+                let which = match out.iter().any(started) {
+                    true => "unwatched",
+                    false => "all",
                 };
                 let mut v = Vec::new();
                 if !out.is_empty() {
-                    let label = format!(
-                        "↓  Download {which} episodes of {}",
-                        plural(out.len(), "show")
-                    );
+                    let shows = plural(out.len(), "show");
+                    let label = format!("↓  Download {which} episodes of {shows}");
                     v.push(Item::new("download", label, ""));
                 }
                 if local > 0 {
-                    v.push(Item::new(
-                        "delete",
-                        format!("✗  Delete downloads of {}", plural(local, "show")),
-                        "",
-                    ));
+                    let label = format!("✗  Delete downloads of {}", plural(local, "show"));
+                    v.push(Item::new("delete", label, ""));
                 }
                 v
             }
             // the safe answer first, both named by what they do, with what that changes
             View::Confirm(p) => {
-                let (no, yes, no_hint, yes_hint) = match p {
-                    Pending::Delete(_) => ("Keep", "Delete", "", String::new()),
+                let mut no_hint = "";
+                let mut yes_hint = String::new();
+                let (no, yes) = match p {
+                    Pending::Delete(_) => ("Keep", "Delete"),
                     Pending::Stop(m, eps) => {
                         let bytes = self.show_downloads(m).deletes_bytes(eps);
-                        let hint = show_downloads::deletes_hint(bytes);
-                        ("Keep downloading", "Stop", "", hint)
+                        yes_hint = show_downloads::deletes_hint(bytes);
+                        ("Keep downloading", "Stop")
                     }
-                    Pending::Pause(..) => ("Keep going", "Pause", "", String::new()),
-                    Pending::Remove(_) => ("Keep on list", "Remove", "", String::new()),
+                    Pending::Pause(..) => ("Keep going", "Pause"),
+                    Pending::Remove(_) => ("Keep on list", "Remove"),
                     // what it saves, as that can be the entry's last (the second half of a
                     // special) or a part's
                     Pending::Progress(marks, _) => {
                         let hints: Vec<String> = marks.iter().map(Mark::hint).collect();
-                        ("Don't save", "Save", "", hints.join(" · "))
+                        yes_hint = hints.join(" · ");
+                        ("Don't save", "Save")
                     }
                     Pending::Quit => {
-                        // when it asks about downloads, which it doesn't while they're paused
-                        let s = self.downloads.snapshot();
                         let mut hint = Vec::new();
                         if self.playing() {
                             hint.push("closes the player");
                         }
-                        if s.pending > 0 && !s.paused {
+                        // when it asks about downloads, which it doesn't while they're paused
+                        if self.downloads.snapshot().going() > 0 {
                             hint.push("downloads kept for next start");
                         }
-                        ("Stay", "Quit", "", hint.join(" · "))
+                        yes_hint = hint.join(" · ");
+                        ("Stay", "Quit")
                     }
                     // dropping them deletes what they got; esc asks again next start
-                    Pending::Resume(..) => (
-                        "Drop them",
-                        "Resume",
-                        "deletes partial files",
-                        String::new(),
-                    ),
+                    Pending::Resume(..) => {
+                        no_hint = "deletes partial files";
+                        ("Drop them", "Resume")
+                    }
                 };
                 vec![
                     Item::new("no", no, no_hint),
@@ -1742,16 +1670,13 @@ impl App {
 
     fn request_quit(&mut self) {
         // paused, nothing runs, and the queue keeps them for the next start
-        let s = self.downloads.snapshot();
-        let downloads = if s.paused { 0 } else { s.pending };
+        let downloads = self.downloads.snapshot().going();
         let saves = self.entries.pending();
         let asked = matches!(self.top().view, View::Confirm(Pending::Quit));
         match still_running(self.playing(), downloads, saves) {
             Some(list) if !asked => {
-                self.push(
-                    format!("{list} still running, quit anyway?"),
-                    View::Confirm(Pending::Quit),
-                );
+                let title = format!("{list} still running, quit anyway?");
+                self.push(title, View::Confirm(Pending::Quit));
             }
             _ => self.quit = true,
         }
@@ -1760,23 +1685,13 @@ impl App {
     fn accept(&mut self) {
         let screen = self.stack.last().unwrap();
         let query = screen.menu.query.trim().to_string();
-        let keys: Vec<String> = screen
-            .menu
-            .selection()
-            .iter()
-            .map(|&i| screen.menu.items[i].key.clone())
-            .collect();
-        let Some(key) = keys
-            .first()
-            .cloned()
-            .or_else(|| matches!(screen.view, View::Input(_)).then(String::new))
-        else {
+        let keys = screen.menu.picked();
+        let input = matches!(screen.view, View::Input(_)).then(String::new);
+        let Some(key) = keys.first().cloned().or(input) else {
             return;
         };
-        let label = screen
-            .menu
-            .current()
-            .map_or(String::new(), |i| i.label.clone());
+        let current = screen.menu.current();
+        let label = current.map_or(String::new(), |i| i.label.clone());
         match &screen.view {
             View::Main | View::Settings => self.main_action(&key, &label),
             View::Playback(m) => {
@@ -1784,31 +1699,21 @@ impl App {
                 if let Some(toggle) = Toggle::from_key(&key) {
                     self.flip(toggle, Some(&m));
                 } else if key == "audio" {
-                    let cur = self.prefs.audio(Some(m.id));
-                    self.push("Audio", View::Audio(Some(m)));
-                    self.top().menu.select_key(cur);
+                    self.pick_audio("Audio", Some(m));
                 }
             }
             View::Setup => match key.as_str() {
-                "install" => self.external = screen.menu.current().map(|i| i.hint.clone()),
+                "install" => self.external = current.map(|i| i.hint.clone()),
                 "login" => self.main_action("login", ""),
                 _ => self.pop(1),
             },
             // marked shows don't count here, "More…" is what the cursor is on
-            View::Shows(list)
-                if list.paged() && screen.menu.current().is_some_and(|i| i.key == "more") =>
-            {
+            View::Shows(list) if list.paged() && current.is_some_and(|i| i.key == "more") => {
                 self.more()
             }
             View::Shows(list) => {
-                let picked: Vec<Media> = keys
-                    .iter()
-                    .filter_map(|k| {
-                        (list.shows.iter())
-                            .find(|m| m.id.to_string() == *k)
-                            .cloned()
-                    })
-                    .collect();
+                let picked = keys.iter().filter_map(|k| list.show(k).cloned());
+                let picked: Vec<Media> = picked.collect();
                 // marks stay until the bulk action runs, so esc from it keeps them
                 if picked.len() > 1 {
                     self.push(format!("{} shows", picked.len()), View::Bulk(picked));
@@ -1848,15 +1753,19 @@ impl App {
             }
             View::Audio(m) => {
                 let id = m.as_ref().map(|m| m.id);
-                let name = m.as_ref().map_or("Default audio".into(), |m| {
-                    format!("Audio for {}", m.name())
-                });
+                let name = match m {
+                    Some(m) => format!("Audio for {}", m.name()),
+                    None => "Default audio".into(),
+                };
                 let follows = match self.prefs.set_audio(id, &key) {
                     Ok(follows) => follows,
                     Err(e) => return self.toast(e.to_string(), true),
                 };
                 let tail = if follows { " · follows default" } else { "" };
-                self.toast(format!("{name}: {}{tail}", prefs::audio_label(&key)), false);
+                self.toast(
+                    format!("{name}: {}{tail}", prefs::audio_names(&key).0),
+                    false,
+                );
                 self.pop(1);
             }
             View::Status(m) => {
@@ -1868,11 +1777,10 @@ impl App {
                         m.name()
                     );
                     self.push(title, View::Confirm(Pending::Remove(m)));
-                    return self.top().menu.select_key("no");
+                    return;
                 }
                 self.toast(format!("Saving {}…", m.name()), false);
-                let work = self.entries.begin(Change::Status(m, key));
-                self.spawn(move || Msg::Entry(vec![work.run()]));
+                self.save(Change::Status(m, key));
             }
             View::Sources(m, q, hits) => {
                 let i: usize = key.parse().unwrap();
@@ -1899,36 +1807,28 @@ impl App {
                     self.pop(1);
                     self.top().menu.marked.clear();
                 } else {
-                    let targets: Vec<DeleteTarget> = list
-                        .iter()
-                        .filter_map(|m| {
-                            self.local
-                                .get(&m.id)
-                                .filter(|s| !s.eps.is_empty() || !s.files.is_empty())
-                        })
+                    let targets: Vec<DeleteTarget> = (list.iter())
+                        .filter_map(|m| self.local.get(&m.id))
+                        .filter(|s| !s.eps.is_empty() || !s.files.is_empty())
                         .map(|s| DeleteTarget::Show(s.dir.clone(), s.files.clone()))
                         .collect();
                     if targets.is_empty() {
                         self.toast("Those downloads are already gone", false);
                         return self.pop(1);
                     }
-                    self.push(
-                        format!("Delete all downloads of {}?", plural(targets.len(), "show")),
-                        View::Confirm(Pending::Delete(targets)),
-                    );
+                    let title =
+                        format!("Delete all downloads of {}?", plural(targets.len(), "show"));
+                    self.push(title, View::Confirm(Pending::Delete(targets)));
                 }
             }
             View::Confirm(p) => {
                 if key != "yes" {
                     if let Pending::Resume(_, files) = p {
-                        let dropped = self.downloads.drop_leftovers(files);
-                        self.toast(
-                            match dropped {
-                                0 => "Another ani-hop took these over already",
-                                _ => "Dropped the unfinished downloads",
-                            },
-                            false,
-                        );
+                        let text = match self.downloads.drop_leftovers(files) {
+                            0 => "Another ani-hop took these over already",
+                            _ => "Dropped the unfinished downloads",
+                        };
+                        self.toast(text, false);
                     }
                     return self.pop(1);
                 }
@@ -1944,52 +1844,39 @@ impl App {
                     }
                     Pending::Delete(targets) => {
                         let targets = targets.clone();
-                        let what = if targets.iter().any(|t| matches!(t, DeleteTarget::Show(..))) {
-                            "show"
-                        } else {
-                            "episode"
+                        let what = match targets.first() {
+                            Some(DeleteTarget::Show(..)) => "show",
+                            _ => "episode",
                         };
                         let (mut failed, mut busy) = (0, 0);
                         for target in &targets {
+                            // the rescan will say so too, in a moment
                             let res = match target {
-                                DeleteTarget::Show(dir, _) => ani::delete_show(dir),
-                                DeleteTarget::Episode(file) => ani::delete_episode(file),
-                            };
-                            match res {
-                                Ok(()) => match target {
-                                    // the rescan will say so too, in a moment
-                                    DeleteTarget::Show(dir, _) => {
-                                        self.local.retain(|_, s| s.dir != *dir);
-                                    }
-                                    DeleteTarget::Episode(file) => {
+                                DeleteTarget::Show(dir, _) => ani::delete_show(dir)
+                                    .map(|()| self.local.retain(|_, s| s.dir != *dir)),
+                                DeleteTarget::Episode(file) => {
+                                    ani::delete_episode(file).map(|()| {
                                         for scan in self.local.values_mut() {
                                             scan.eps.retain(|e| e.path != *file);
                                             scan.files.retain(|f| f != file);
                                         }
-                                    }
-                                },
-                                Err(e) => {
-                                    failed += 1;
-                                    busy += (e.kind() == std::io::ErrorKind::ResourceBusy) as usize;
+                                    })
                                 }
+                            };
+                            if let Err(e) = res {
+                                failed += 1;
+                                busy += (e.kind() == std::io::ErrorKind::ResourceBusy) as usize;
                             }
                         }
-                        let n = targets.len();
-                        let done = match (failed, busy) {
-                            (0, _) => format!("Deleted {}", plural(n, what)),
-                            (_, 0) => format!("Deleted {} of {}", n - failed, plural(n, what)),
-                            (_, busy) => format!(
-                                "Deleted {} of {} · {busy} still downloading",
-                                n - failed,
-                                plural(n, what)
-                            ),
-                        };
-                        self.toast(done, failed > 0);
-                        self.pop(1);
-                        // back on the list they were picked from
-                        if matches!(self.top().view, View::Bulk(_) | View::DlChoice(..)) {
-                            self.pop(1);
+                        let mut done = plural(targets.len(), what);
+                        if failed > 0 {
+                            done = format!("{} of {done}", targets.len() - failed);
                         }
+                        if busy > 0 {
+                            done = format!("{done} · {busy} still downloading");
+                        }
+                        self.toast(format!("Deleted {done}"), failed > 0);
+                        self.pop_question();
                         self.top().menu.marked.clear();
                     }
                     Pending::Pause(m, ep) => {
@@ -1999,10 +1886,7 @@ impl App {
                         if self.downloads.pause(m.id, ep) {
                             self.toast(PAUSED, false);
                         }
-                        self.pop(1);
-                        if matches!(self.top().view, View::DlChoice(..)) {
-                            self.pop(1);
-                        }
+                        self.pop_question();
                     }
                     Pending::Stop(m, eps) => {
                         // what finished or was stopped meanwhile stays as it is
@@ -2011,10 +1895,7 @@ impl App {
                             self.toast(format!("Stopped downloading {}", which(&stop)), false);
                             self.stop(&m, &stop);
                         }
-                        self.pop(1);
-                        if matches!(self.top().view, View::DlChoice(..)) {
-                            self.pop(1);
-                        }
+                        self.pop_question();
                         self.top().menu.marked.clear();
                     }
                     Pending::Remove(m) => {
@@ -2024,8 +1905,7 @@ impl App {
                             return;
                         };
                         self.toast(format!("Removing {}…", m.name()), false);
-                        let work = self.entries.begin(Change::Remove(m, entry));
-                        self.spawn(move || Msg::Entry(vec![work.run()]));
+                        self.save(Change::Remove(m, entry));
                     }
                     Pending::Progress(marks, asked) => {
                         // saved only while AniList still has the progress the question showed
@@ -2040,6 +1920,27 @@ impl App {
             }
             View::Input(input) => self.submit(input.clone(), query),
         }
+    }
+
+    /// Back on the list that what the question on top is about was picked from.
+    fn pop_question(&mut self) {
+        self.pop(1);
+        if matches!(self.top().view, View::Bulk(_) | View::DlChoice(..)) {
+            self.pop(1);
+        }
+    }
+
+    /// The audio picker, for show `m` (None: every show), on the one it has now.
+    fn pick_audio(&mut self, title: &str, m: Option<Media>) {
+        let now = self.prefs.audio(m.as_ref().map(|m| m.id));
+        self.push(title, View::Audio(m));
+        self.top().menu.select_key(now);
+    }
+
+    /// Has AniList make `change`, in the background.
+    fn save(&mut self, change: Change) {
+        let work = self.entries.begin(change);
+        self.spawn(move || Msg::Entry(vec![work.run()]));
     }
 
     /// Back on an episode list after marking the episode under its cursor: the next one is
@@ -2063,8 +1964,7 @@ impl App {
         };
         match list.more() {
             Ok(Some((sort, search, page))) => {
-                let (c, stamp) = (self.client.clone(), self.entries.stamp());
-                self.spawn(move || {
+                self.ask(move |c, stamp| {
                     let more = match search {
                         Some(q) => c.search(&q, page),
                         None => c.browse(&sort, None, page),
@@ -2077,13 +1977,13 @@ impl App {
         }
     }
 
-    /// Cache key of a ranking, per user: its entries carry that user's list status and progress.
-    fn ranking_key(&self, sort: &str) -> String {
-        format!("{}-{sort}", self.user.as_ref().map_or(0, |u| u.0))
+    /// Cache key of a list or ranking, per user: its entries carry that user's list status and
+    /// progress.
+    fn cache_key(&self, sort: &str) -> String {
+        format!("{}-{sort}", self.user_id().unwrap_or(0))
     }
 
     fn main_action(&mut self, key: &str, label: &str) {
-        let c = self.client.clone();
         if key.starts_with("continue:") {
             if let Some(m) = self.on_continue_row(key).cloned() {
                 self.go_on_with(m);
@@ -2092,9 +1992,9 @@ impl App {
         }
         if let Some(sort) = key.strip_prefix("browse:") {
             let sort = sort.to_string();
-            let cache = self.ranking_key(&sort);
+            let cache = self.cache_key(&sort);
             let feed = Feed::Pages(sort.clone(), None, Some(2), false);
-            return self.push_loading(label, feed, Some(cache), move || c.browse(&sort, None, 1));
+            return self.push_loading(label, feed, Some(cache), move |c| c.browse(&sort, None, 1));
         }
         if let Some(toggle) = Toggle::from_key(key) {
             return self.flip(toggle, None);
@@ -2116,11 +2016,7 @@ impl App {
                 Some(id) => self.start_auth(&id),
                 None => self.ask_client_id(),
             },
-            "audio" => {
-                let cur = self.prefs.audio(None);
-                self.push("Default audio", View::Audio(None));
-                self.top().menu.select_key(cur);
-            }
+            "audio" => self.pick_audio("Default audio", None),
             "logout" => {
                 match self.log_out() {
                     Ok(()) => self.toast("Logged out", false),
@@ -2149,9 +2045,9 @@ impl App {
             "quit" => self.request_quit(),
             list => {
                 let status = list.trim_start_matches("list:").to_string();
-                let user = self.user.as_ref().map_or(0, |u| u.0);
-                let cache = format!("{user}-{status}");
-                self.push_loading(list_label(&status), Feed::Whole, Some(cache), move || {
+                let user = self.user_id().unwrap_or(0);
+                let cache = self.cache_key(&status);
+                self.push_loading(list_label(&status), Feed::Whole, Some(cache), move |c| {
                     c.list(user, &status)
                 });
             }
@@ -2183,11 +2079,10 @@ impl App {
                 self.ask_client_id();
             }
             Input::Search => {
-                let c = self.client.clone();
                 let feed = Feed::Pages("SEARCH_MATCH".into(), Some(text.clone()), None, false);
-                let (list, ask) = List::open(feed, None, std::time::SystemTime::now());
-                let (id, stamp) = (self.push(&text, View::Shows(list)), self.entries.stamp());
-                self.spawn(move || {
+                let (list, ask) = List::open(feed, None, SystemTime::now());
+                let id = self.push(&text, View::Shows(list));
+                self.ask(move |c, stamp| {
                     // the last AniList search is what found them: More… goes on with it
                     let mut searched = text.clone();
                     let found = |q: &str| {
@@ -2202,14 +2097,11 @@ impl App {
             Input::ClientId => {
                 // AniList shows a secret right next to it, and a saved wrong one blocks login
                 if !text.chars().all(|c| c.is_ascii_digit()) {
-                    return self.toast(
-                        "The client ID is the number AniList shows, not the secret",
-                        true,
-                    );
+                    let text = "The client ID is the number AniList shows, not the secret";
+                    return self.toast(text, true);
                 }
-                if let Err(e) =
-                    ani::write_private(&ani::config_dir().join("client_id"), text.as_bytes())
-                {
+                let file = ani::config_dir().join("client_id");
+                if let Err(e) = ani::write_private(&file, text.as_bytes()) {
                     return self.toast(e.to_string(), true);
                 }
                 self.pop(1);
@@ -2221,8 +2113,7 @@ impl App {
                     return self.toast(e.to_string(), true);
                 }
                 self.set_login(Some(token));
-                let c = self.client.clone();
-                self.spawn(move || Msg::Viewer(c.token.clone(), c.viewer()));
+                self.check_login();
                 self.toast("Checking token…", false);
                 self.pop(1);
             }
@@ -2255,8 +2146,7 @@ impl App {
     /// on its show's page or episode list. Not while one's starting or playing: "next" is that
     /// one until it's marked. Not with a save on its way either, whose answer changes "next".
     fn preload_next(&mut self) {
-        let (View::Show(m) | View::Episodes(m, EpMode::Play)) = &self.stack.last().unwrap().view
-        else {
+        let (View::Show(m) | View::Episodes(m, EpMode::Play)) = &self.screen().view else {
             return;
         };
         if !self.prefs.preload()
@@ -2270,9 +2160,8 @@ impl App {
             return;
         };
         let next = self.progress(m).next().to_string();
-        let on_disk = (self.local.get(&m.id)).is_some_and(|s| s.eps.iter().any(|e| e.ep == next));
         // not out at the provider, or it plays from disk
-        if on_disk || !src.episodes.contains(&next) {
+        if self.on_disk(m, &next) || !src.episodes.contains(&next) {
             return;
         }
         self.focus.on_screen(m.id);
@@ -2313,8 +2202,7 @@ impl App {
         }
         if !matches!(self.related.get(&seed), Some(Related::Walking)) {
             self.related.insert(seed, Related::Walking);
-            let (c, stamp) = (self.client.clone(), self.entries.stamp());
-            self.spawn(move || Msg::Series(seed, stamp, c.series(seed)));
+            self.ask(move |c, stamp| Msg::Series(seed, stamp, c.series(seed)));
         }
     }
 
@@ -2332,37 +2220,18 @@ impl App {
 
     fn show_action(&mut self, m: Media, row: ShowRow) {
         match row {
-            // their lists open at once and say why they're empty, without asking ani-cli
-            ShowRow::Episodes | ShowRow::Downloads | ShowRow::Watched if self.upcoming(&m) => {
-                let mode = match row {
-                    ShowRow::Episodes => EpMode::Play,
-                    ShowRow::Downloads => EpMode::Download,
-                    _ => EpMode::Watched,
-                };
-                self.fulfill(m, Want::Episodes(mode));
-            }
             ShowRow::Next if self.saving_progress(&m) => {
                 self.toast("Saving your progress…", false);
             }
             ShowRow::Next => self.play(m.clone(), self.progress(&m).next().to_string()),
-            ShowRow::Episodes => self.resolve(&m, Some(Want::Episodes(EpMode::Play))),
-            // what's on disk can be deleted before ani-cli answers, or without it
-            ShowRow::Downloads
-                if self.sources.get(m.id).is_none()
-                    && !self.show_downloads(&m).on_disk().is_empty() =>
-            {
-                self.resolve(&m, None);
-                self.fulfill(m, Want::Episodes(EpMode::Download));
-            }
-            ShowRow::Downloads => self.resolve(&m, Some(Want::Episodes(EpMode::Download))),
+            ShowRow::Episodes => self.open_episodes(m, EpMode::Play),
+            ShowRow::Downloads => self.open_episodes(m, EpMode::Download),
+            ShowRow::Watched => self.open_episodes(m, EpMode::Watched),
             ShowRow::Status => _ = self.push("List status", View::Status(m)),
             ShowRow::Related => self.open_related(&m),
-            ShowRow::Watched => self.resolve(&m, Some(Want::Episodes(EpMode::Watched))),
             ShowRow::Source => {
-                let q = self
-                    .sources
-                    .get(m.id)
-                    .map_or_else(|| source::default_query(&m), |s| s.query.clone());
+                let src = self.sources.get(m.id);
+                let q = src.map_or_else(|| source::default_query(&m), |s| s.query.clone());
                 self.push("Change source", View::Input(Input::SourceQuery(m)));
                 self.top().menu.paste(&q);
             }
@@ -2374,6 +2243,23 @@ impl App {
             ShowRow::AniList => open_url(&format!("https://anilist.co/anime/{}", m.id)),
             ShowRow::Playback => _ = self.push("Playback", View::Playback(m)),
         }
+    }
+
+    fn open_episodes(&mut self, m: Media, mode: EpMode) {
+        let want = Want::Episodes(mode);
+        // its list opens at once and says why it's empty, without asking ani-cli
+        if self.upcoming(&m) {
+            return self.fulfill(m, want);
+        }
+        // what's on disk can be deleted before ani-cli answers, or without it
+        if mode == EpMode::Download
+            && self.sources.get(m.id).is_none()
+            && !self.show_downloads(&m).on_disk().is_empty()
+        {
+            self.resolve(&m, None);
+            return self.fulfill(m, want);
+        }
+        self.resolve(&m, Some(want));
     }
 
     /// Opens a list on the known (maybe cached) source right away and re-resolves it in the
@@ -2418,10 +2304,8 @@ impl App {
     /// Says a question has to wait for `m`'s parts, and looks them up if nothing does.
     fn still_checking(&mut self, m: &Media) {
         self.want_parts(m);
-        let text = format!(
-            "Still checking {}'s parts · try again in a moment",
-            m.name()
-        );
+        let name = m.name();
+        let text = format!("Still checking {name}'s parts · try again in a moment");
         self.toast(text, false);
     }
 
@@ -2443,10 +2327,8 @@ impl App {
     /// count, not single episodes, so Yes goes first only when that changes no other episode.
     fn ask_progress(&mut self, m: &Media, ep: &str, mark: Option<Mark>, title: String) {
         let Some(mark) = mark else {
-            return self.toast(
-                format!("Episode {ep} isn't a number AniList can count"),
-                true,
-            );
+            let text = format!("Episode {ep} isn't a number AniList can count");
+            return self.toast(text, true);
         };
         // what else Yes changes goes in the question, which wraps; a hint would be cut
         let title = format!("{title} {}", mark.also()).trim_end().to_string();
@@ -2469,7 +2351,6 @@ impl App {
         let also = self.progress(m).none_also();
         let title = format!("Watched no episodes of {}? {also}", m.name());
         self.push(title, View::Confirm(Pending::Progress(marks, None)));
-        self.top().menu.select_key("no");
     }
 
     /// Switches `toggle`, for show `m` (None: every show).
@@ -2483,8 +2364,7 @@ impl App {
         let (_, what, how) = toggle.words();
         let whose = m.map_or(String::new(), |m| format!(" for {}", m.name()));
         let state = match (on, follows) {
-            (true, true) => "on · follows Settings".into(),
-            (false, true) => "off · follows Settings".into(),
+            (_, true) => format!("{} · follows Settings", on_off(on)),
             (true, false) => format!("on{how}"),
             (false, false) => "off".into(),
         };
@@ -2512,10 +2392,10 @@ impl App {
         let what = cast_what(m, ep);
         match self.show_downloads(m).cast(ep) {
             CastAction::Cast => return false,
-            CastAction::Elsewhere => self.toast(
-                format!("Couldn't cast {what} · another ani-hop is downloading it"),
-                true,
-            ),
+            CastAction::Elsewhere => {
+                let text = format!("Couldn't cast {what} · another ani-hop is downloading it");
+                self.toast(text, true);
+            }
             CastAction::Wait { paused } => {
                 let text = match paused {
                     true => format!("Downloads paused · resume to download and cast episode {ep}"),
@@ -2577,12 +2457,9 @@ impl App {
 
     fn play(&mut self, m: Media, ep: String) {
         // as the last scan found it: the attempt looks again, as that may take a sleeping disk
-        let on_disk = (self.local.get(&m.id)).is_some_and(|s| s.eps.iter().any(|e| e.ep == ep));
-        let (lookup, prefs, stamp) = (
-            self.sources.to_play(m.id),
-            self.prefs.for_show(m.id),
-            self.entries.stamp(),
-        );
+        let on_disk = self.on_disk(&m, &ep);
+        let (lookup, prefs) = (self.sources.to_play(m.id), self.prefs.for_show(m.id));
+        let stamp = self.entries.stamp();
         match (self.playback).start(&m, &ep, on_disk, lookup, prefs, stamp) {
             Start::Busy(title) => self.toast(format!("Still starting {title}…"), false),
             Start::Lookup => self.resolve(&m, Some(Want::Play(ep))),
@@ -2640,9 +2517,7 @@ impl App {
         match msg {
             Msg::Shows(id, stamp, res, ask, searched) => {
                 let res = self.observed(stamp, res);
-                let fallback = res
-                    .as_ref()
-                    .is_ok_and(|l| l.iter().any(|m| !m.on_anilist()))
+                let fallback = (res.iter().flatten()).any(|m| !m.on_anilist())
                     && self.stack.iter().any(|s| s.id == id);
                 self.fill(id, |v| match v {
                     View::Shows(list) => {
@@ -2683,17 +2558,15 @@ impl App {
             Msg::Watching(user, stamp, res, ask) => {
                 let res = self.observed(stamp, res);
                 // asked for someone who isn't logged in anymore; another read is on its way
-                if self.user.as_ref().map(|u| u.0) != Some(user)
-                    || res.as_ref().err().is_some_and(String::is_empty)
-                {
+                if self.user_id() != Some(user) || res.as_ref().is_err_and(String::is_empty) {
                     return;
                 }
                 self.reading_watching = false;
                 // a failed one keeps what's known: the row still works, and it's nothing to say
                 let read = (self.watching.as_mut()).is_some_and(|l| l.refreshed(ask, res).is_ok());
                 if read && let Some(m) = self.last_played.clone() {
-                    let shows = self.watching.iter().flat_map(|l| &l.shows);
-                    match shows.into_iter().find(|s| s.id == m.id).cloned() {
+                    let fresh = self.watching_shows().find(|s| s.id == m.id).cloned();
+                    match fresh {
                         Some(fresh) => self.update_last_played(fresh),
                         None if self.left_watching(&m, stamp) => self.forget_last_played(),
                         None => {}
@@ -2702,7 +2575,7 @@ impl App {
                 // what enter on the row took for next isn't known anymore
                 if read
                     && self.continuing.is_some()
-                    && let View::Show(m) = &self.stack.last().unwrap().view
+                    && let View::Show(m) = &self.screen().view
                     && self.left_watching(m, stamp)
                 {
                     let text = format!("{} isn't on Watching anymore", m.name());
@@ -2726,24 +2599,18 @@ impl App {
             Msg::Viewer(token, _) if token != self.client.token => {}
             Msg::Viewer(_, Ok((id, name, english))) => {
                 anilist::ENGLISH_TITLES.store(english, Ordering::Relaxed);
-                let _ = ani::write_private(
-                    &user_path(),
-                    serde_json::json!([id, name, english])
-                        .to_string()
-                        .as_bytes(),
-                );
+                let user = serde_json::json!([id, name, english]).to_string();
+                let _ = ani::write_private(&user_path(), user.as_bytes());
                 let login = self.user.is_none();
-                let known = self.user.as_ref().is_some_and(|u| u.0 == id);
+                let known = self.user_id() == Some(id);
+                let welcome = format!("Logged in as {name}");
                 self.user = Some((id, name));
                 // from the start, it went by who was logged in last time
                 if !known {
                     self.read_continue();
                 }
                 if login {
-                    self.toast(
-                        format!("Logged in as {}", self.user.as_ref().unwrap().1),
-                        false,
-                    );
+                    self.toast(welcome, false);
                     self.back_to_main();
                     self.top().menu.edit(String::clear);
                 }
@@ -2823,7 +2690,7 @@ impl App {
                     false => Err(String::new()),
                 });
                 // an earlier login's says nothing, and this login's may be out
-                if res.as_ref().err().is_some_and(String::is_empty) {
+                if res.as_ref().is_err_and(String::is_empty) {
                     return;
                 }
                 match &res {
@@ -2961,60 +2828,44 @@ impl App {
                     let counted = self.counted(&end.show, &end.ep);
                     // shortcut: a show never looked up this session goes by its downloads alone;
                     // resolve it first if autoplay should stream past them
-                    let listed = self
-                        .sources
-                        .get(end.show.id)
-                        .map_or(&[][..], |s| &s.episodes);
+                    let listed = self.sources.episodes(end.show.id);
                     let episodes = self.show_downloads(&end.show).episodes(listed);
-                    let decision = {
-                        let progress = self.progress(&end.show);
-                        end.decide(
-                            same_login,
-                            self.user.is_some(),
-                            autoplay_on,
-                            counted,
-                            &progress,
-                            &episodes,
-                        )
-                    };
+                    let login = self.user.is_some();
+                    let progress = self.progress(&end.show);
+                    let decision = end.decide(
+                        same_login,
+                        login,
+                        autoplay_on,
+                        counted,
+                        &progress,
+                        &episodes,
+                    );
                     if let Some(m) = decision.record_played {
                         self.played(m);
                     }
+                    let (show, ep) = (end.show, end.ep);
                     match decision.after {
-                        AfterEpisode::Failed { ep, error } => {
+                        AfterEpisode::Failed(error) => {
                             self.toast(format!("Couldn't play episode {ep} · {error}"), true);
                         }
-                        AfterEpisode::Autoplay {
-                            show,
-                            ep,
-                            next,
-                            mark,
-                        } => {
+                        AfterEpisode::Autoplay { next, mark } => {
                             if let Some(mark) = mark {
-                                let work = self.entries.begin(Change::Progress(mark));
-                                self.spawn(move || Msg::Entry(vec![work.run()]));
+                                self.save(Change::Progress(mark));
                             }
                             self.next_after(Some((show.id, ep)));
                             self.play(show, next);
                         }
-                        AfterEpisode::LastEpisode { show, ep, mark } => {
+                        AfterEpisode::LastEpisode { mark } => {
                             if let Some(mark) = mark {
-                                let work = self.entries.begin(Change::Progress(mark));
-                                self.spawn(move || Msg::Entry(vec![work.run()]));
+                                self.save(Change::Progress(mark));
                             }
-                            self.next_after(Some((show.id, ep.clone())));
-                            self.toast(
-                                format!("Episode {ep} is the last one out for {}", show.name()),
-                                false,
-                            );
+                            let text =
+                                format!("Episode {ep} is the last one out for {}", show.name());
+                            self.next_after(Some((show.id, ep)));
+                            self.toast(text, false);
                         }
-                        AfterEpisode::AskWatched { show, ep, mark } => {
-                            let title = format!("Mark episode {ep} of {} as watched?", show.name());
-                            self.ask_progress(&show, &ep, Some(mark), title);
-                        }
-                        AfterEpisode::HoldForParts { show, ep } => {
-                            self.want_parts(&show);
-                            self.parts.hold(show, ep);
+                        AfterEpisode::AskWatched(ep) | AfterEpisode::HoldForParts(ep) => {
+                            self.ask_watched(show, ep);
                         }
                         AfterEpisode::Nothing => {}
                     }
@@ -3033,8 +2884,7 @@ impl App {
                     .collect();
                 if self.ask_local && !ids.is_empty() {
                     self.ask_local = false;
-                    let (c, stamp) = (self.client.clone(), self.entries.stamp());
-                    self.spawn(move || Msg::Local(stamp, c.shows(&ids)));
+                    self.ask(move |c, stamp| Msg::Local(stamp, c.shows(&ids)));
                 }
                 self.downloaded = Some(shows);
                 self.rebuild();
@@ -3055,10 +2905,10 @@ impl App {
                 match res {
                     Ok(()) => self.toast(format!("Downloaded {label}"), false),
                     // the queue paused and kept it
-                    Err(e) if ani::unreachable(&e) => self.toast(
-                        format!("Downloads paused · {e} · enter a queued episode to resume"),
-                        true,
-                    ),
+                    Err(e) if ani::unreachable(&e) => {
+                        let text = "enter a queued episode to resume";
+                        self.toast(format!("Downloads paused · {e} · {text}"), true);
+                    }
                     Err(e) => self.toast(format!("{label}: {e}"), true),
                 }
                 self.refresh();
@@ -3131,10 +2981,8 @@ pub fn plural(n: usize, word: &str) -> String {
 }
 
 pub fn list_label(status: &str) -> &'static str {
-    LISTS
-        .iter()
-        .find(|l| l.0 == status)
-        .map_or("on list", |l| l.1)
+    let list = LISTS.iter().find(|l| l.0 == status);
+    list.map_or("on list", |l| l.1)
 }
 
 /// Runs test `name` again in a child process with `env` set (temp XDG dirs, a stub first on

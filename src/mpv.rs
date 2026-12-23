@@ -1,7 +1,7 @@
 //! Concrete playback adapter: runs ani-cli, mpv, yt-dlp (via mpv) and catt, tracks open
 //! player processes so quitting closes them, and detects whether an episode played to the end.
 
-use crate::ani::{self, ANI_CLI_LIMIT, NO_NETWORK, ani_cli, follow, last_error, plain};
+use crate::ani::{self, ANI_CLI_LIMIT, NO_ANSWER, NO_NETWORK, ani_cli, follow, last_error, plain};
 use crate::anilist::Media;
 use crate::playback::{OPENING, Player};
 use crate::prefs;
@@ -11,7 +11,8 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -67,11 +68,25 @@ pub fn player_open() -> bool {
 
 /// Closes the players, as ani-hop quits: nothing would be left to ask about saving the episode.
 pub fn close_players() {
-    let all: Vec<u32> = [&PLAYERS, &AHEAD]
-        .into_iter()
-        .flat_map(|list| pids(list).drain(..).collect::<Vec<_>>())
-        .collect();
+    let mut all = std::mem::take(&mut *pids(&PLAYERS));
+    all.append(&mut pids(&AHEAD));
     all.into_iter().for_each(ani::end);
+}
+
+/// Starts `cmd`, called `name` when that fails, for `follow` to read; on `list` until the other
+/// half of the answer is dropped.
+fn start(
+    cmd: &mut Command,
+    name: &str,
+    list: &'static Mutex<Vec<u32>>,
+) -> Result<(Child, Listed), String> {
+    let child = (cmd.stdin(Stdio::null()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{name}: {e}"))?;
+    let listed = Listed::on(list, &child);
+    Ok((child, listed))
 }
 
 /// ani-cli for streams, mpv for files and trailers, catt for casting.
@@ -87,7 +102,32 @@ impl Player for Mpv {
         skip: bool,
         step: &dyn Fn(Option<&'static str>),
     ) -> Result<bool, String> {
-        stream(m, src, ep, audio, skip, step)
+        let (mut cli, subs) = stream_command(m, src, ep, audio, skip);
+        let (child, _player) = start(&mut cli, "ani-cli", &PLAYERS)?;
+        // up to mpv only: another player may never say it's there, and one playing mustn't be ended
+        let limit = match own_player() {
+            None => ANI_CLI_LIMIT,
+            Some(_) => Duration::MAX,
+        };
+        let watch = Watchdog::start(child.id(), limit);
+        let mut end = End::default();
+        let played = follow(child, |l| {
+            if l == PLAYER_STARTS || l.starts_with("VO:") {
+                watch.disarm();
+            }
+            end.hear(l);
+            stream_step(l, step)
+        });
+        watch.disarm();
+        // gone once the player is, which read it at the start
+        if let Some(file) = subs {
+            let _ = fs::remove_file(file);
+        }
+        match played {
+            (true, _) => Ok(end.played()),
+            (false, _) if watch.stalled() => Err(NO_ANSWER.into()),
+            (false, stderr) => Err(last_error(&stderr)),
+        }
     }
 
     fn hold(
@@ -98,16 +138,50 @@ impl Player for Mpv {
         audio: &str,
         skip: bool,
     ) -> Result<Held, String> {
-        hold_stream(m, src, ep, audio, skip)
+        let (mut cli, subs) = stream_command(m, src, ep, audio, skip);
+        let file = ani::scratch("held");
+        cli.env("ANIHOP_HOLD", &file)
+            // nothing's watched yet
+            .env("ANI_CLI_HIST_DIR", ani::probe_dir());
+        // from here on the subtitles go with it, also when it fails
+        let args = Vec::new();
+        let mut held = Held { args, subs };
+        let (child, _listed) = start(&mut cli, "ani-cli", &AHEAD)?;
+        let out = ani::wait_within(child, ANI_CLI_LIMIT).ok_or(NO_ANSWER)?;
+        let args = fs::read(&file);
+        let _ = fs::remove_file(&file);
+        match args {
+            Ok(args) if out.status.success() => {
+                let args = args.split(|b| *b == 0).filter(|a| !a.is_empty());
+                let args = args.map(|a| String::from_utf8_lossy(a).into_owned());
+                held.args = args.collect();
+                Ok(held)
+            }
+            _ => Err(last_error(&out.stderr)),
+        }
     }
 
     fn replay(&self, held: &Held, step: &dyn Fn(Option<&'static str>)) -> Replayed {
-        play_held(held, || step(None))
+        let mut mpv = Command::new("mpv");
+        // for the skip script, which asks ani-hop for the times
+        mpv.args(&held.args).env("ANIHOP_EXE", ani::exe());
+        let (child, _player) = match start(&mut mpv, "mpv", &PLAYERS) {
+            Ok(started) => started,
+            Err(e) => return Replayed::Ended(Err(e)),
+        };
+        let mut shown = false;
+        let played = watch_mpv(child, || {
+            shown = true;
+            step(None)
+        });
+        match played {
+            Err(_) if !shown => Replayed::TooOld,
+            played => Replayed::Ended(played),
+        }
     }
 
     fn on_disk(&self, m: &Media, ep: &str) -> Option<PathBuf> {
-        let eps = ani::local_episodes(&ani::folder(m));
-        eps.into_iter().find(|(e, _)| e == ep).map(|f| f.1)
+        ani::episode_in(&ani::folder(m), ep)
     }
 
     fn file(
@@ -119,11 +193,29 @@ impl Player for Mpv {
         skip: bool,
         up: &mut dyn FnMut(),
     ) -> Result<bool, String> {
-        play_file(m, ep, file, audio, skip, up)
+        let mut mpv = Command::new("mpv");
+        mpv.args(LOUD_MPV)
+            .arg(format!("--force-media-title={} Episode {ep}", m.name()))
+            .args(hwdec_unset().then_some(HWDEC));
+        let vtt = file.with_extension("vtt");
+        if vtt.exists() {
+            mpv.arg(format!("--sub-file={}", vtt.display()));
+            if prefs::hide_subs(audio, ani::is_dub(file)) {
+                mpv.arg("--sub-visibility=no");
+            }
+        }
+        if let Some(mal) = m.id_mal {
+            let last = skip::last_episode(m, &[], ep);
+            mpv.arg(format!("--script={}", ani::skip_script().display()))
+                .args(skip::ask_later(mal, ep, ani::is_dub(file), last, skip))
+                .env("ANIHOP_EXE", ani::exe());
+        }
+        let (child, _player) = start(mpv.arg(file), "mpv", &PLAYERS)?;
+        watch_mpv(child, up)
     }
 
     fn trailer(&self, m: &Media, url: &str, up: &mut dyn FnMut()) -> Result<(), String> {
-        play_trailer(m, url, up)
+        run_trailer(trailer_command(m, url), url, ANI_CLI_LIMIT, up)
     }
 
     fn cast(
@@ -175,6 +267,19 @@ fn player_up(line: &str, up: &mut impl FnMut()) {
     }
 }
 
+/// Follows mpv playing an episode until it closes. Ok(true): it played to the end.
+fn watch_mpv(child: Child, mut up: impl FnMut()) -> Result<bool, String> {
+    let mut end = End::default();
+    let played = follow(child, |l| {
+        end.hear(l);
+        player_up(l, &mut up)
+    });
+    match played {
+        (true, _) => Ok(end.played()),
+        (false, stderr) => Err(last_error(&stderr)),
+    }
+}
+
 /// What a stream waits on, from ani-cli's output: FAKE_MPV says when it starts mpv, which takes
 /// a moment longer than everything before it to show the episode.
 fn stream_step(line: &str, step: &dyn Fn(Option<&'static str>)) {
@@ -210,36 +315,29 @@ pub fn hwdec_unset() -> bool {
 /// comes after ours.
 fn config_leaves_hwdec(mpv: &dyn Fn() -> Command) -> bool {
     let ask = |args: &[&str]| {
-        let child = (mpv().args(args).stdin(Stdio::null()))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        // one stuck on the config files mustn't outlive ani-hop
-        let _listed = Listed::on(&AHEAD, &child);
+        // on the list, as one stuck on the config files mustn't outlive ani-hop
+        let (child, _listed) = start(mpv().args(args), "mpv", &AHEAD).ok()?;
         let out = ani::wait_within(child, Duration::from_secs(5))?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.status.success().then_some(said)
     };
-    let Some(said) = ask(&["-v", "--profile=help"]) else {
-        return false;
+    let leaves = || {
+        let said = ask(&["-v", "--profile=help"])?;
+        if !said.contains("Setting option 'profile' = 'help'") || config_may_set_hwdec(&said) {
+            return None;
+        }
+        let builtin = ask(&["--no-config", "--profile=help"])?;
+        let builtin = profiles(&builtin);
+        if builtin.is_empty() {
+            return None;
+        }
+        let mut own = profiles(&said).into_iter().filter(|p| !builtin.contains(p));
+        Some(own.all(|p| {
+            let shown = ask(&[&format!("--show-profile={p}")]);
+            shown.is_some_and(|s| s.starts_with("Profile ") && !profile_may_set_hwdec(&s))
+        }))
     };
-    if !said.contains("Setting option 'profile' = 'help'") || config_may_set_hwdec(&said) {
-        return false;
-    }
-    let Some(builtin) = ask(&["--no-config", "--profile=help"]) else {
-        return false;
-    };
-    let builtin = profiles(&builtin);
-    if builtin.is_empty() {
-        return false;
-    }
-    let mut own = profiles(&said).into_iter().filter(|p| !builtin.contains(p));
-    own.all(|p| {
-        let shown = ask(&[&format!("--show-profile={p}")]);
-        shown.is_some_and(|shown| shown.starts_with("Profile ") && !profile_may_set_hwdec(&shown))
-    })
+    leaves().unwrap_or(false)
 }
 
 /// From `mpv -v`: hwdec itself, or a config next to each file, which only that file would show.
@@ -295,10 +393,7 @@ fn stream_command(
     }
     cli.env(skip::JUMP, if skip { "yes" } else { "no" });
     let subs = ani::subs_page(m, src, ep, prefs::dub(audio)).map(|page| {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let name = format!("subs-{}-{n}.vtt", std::process::id());
-        let file = ani::cache_dir().join("probe").join(name);
+        let file = ani::scratch("subs").with_extension("vtt");
         cli.env("ANIHOP_SUBS_FILE", &file)
             .env("ANIHOP_SUBS_PAGE", page);
         file
@@ -306,98 +401,40 @@ fn stream_command(
     cli.env("ANI_CLI_PLAYER", player)
         .env("ANI_CLI_MODE", ani::mode(prefs::dub(audio)))
         .env("ANI_CLI_PLAYER_FLAGS", flags)
-        .args([
-            // asks ani-hop's stand-in for ani-skip, whose answer has the chapters even with
-            // skipping off
-            "--skip",
-            "--exit-after-play",
-            "-S",
-            &src.index.to_string(),
-            "-e",
-            ep,
-            &plain(&src.query),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // asks ani-hop's stand-in for ani-skip, whose answer has the chapters even with skipping
+        // off
+        .args(["--skip", "--exit-after-play"])
+        .args(["-S", &src.index.to_string(), "-e", ep, &plain(&src.query)]);
     (cli, subs)
 }
 
-/// Ends a child process if it hasn't reached the player within `limit`.
+/// Ends a child process if it hasn't reached the player within its limit; not anymore once it's
+/// disarmed or dropped.
 struct Watchdog {
-    done: Arc<AtomicBool>,
+    reached: Sender<()>,
     stalled: Arc<AtomicBool>,
 }
 
 impl Watchdog {
-    fn start(pid: u32, limit: Duration, armed: bool) -> Self {
-        let done = Arc::new(AtomicBool::new(!armed));
+    fn start(pid: u32, limit: Duration) -> Self {
+        let (reached, hears) = mpsc::channel();
         let stalled = Arc::new(AtomicBool::new(false));
-        if armed {
-            let (done, stalled) = (done.clone(), stalled.clone());
-            std::thread::spawn(move || {
-                let since = std::time::Instant::now();
-                while !done.load(Ordering::Relaxed) {
-                    if since.elapsed() >= limit {
-                        if !done.swap(true, Ordering::Relaxed) {
-                            stalled.store(true, Ordering::Relaxed);
-                            ani::end(pid);
-                        }
-                        return;
-                    }
-                    std::thread::sleep(limit.min(Duration::from_millis(200)));
-                }
-            });
-        }
-        Watchdog { done, stalled }
+        let stalls = stalled.clone();
+        std::thread::spawn(move || {
+            if hears.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                stalls.store(true, Ordering::Relaxed);
+                ani::end(pid);
+            }
+        });
+        Watchdog { reached, stalled }
     }
 
     fn disarm(&self) {
-        self.done.store(true, Ordering::Relaxed);
+        let _ = self.reached.send(());
     }
 
     fn stalled(&self) -> bool {
         self.stalled.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.disarm();
-    }
-}
-
-/// Streams through ani-cli; `step` hears when mpv starts, and None once it
-/// shows the episode. Ok(true): mpv played it to the end.
-fn stream(
-    m: &Media,
-    src: &Source,
-    ep: &str,
-    audio: &str,
-    skip: bool,
-    step: &dyn Fn(Option<&'static str>),
-) -> Result<bool, String> {
-    let (mut cli, subs) = stream_command(m, src, ep, audio, skip);
-    let child = cli.spawn().map_err(|e| format!("ani-cli: {e}"))?;
-    let _player = Listed::on(&PLAYERS, &child);
-    // up to mpv only: another player may never say it's there, and one playing mustn't be ended
-    let watch = Watchdog::start(child.id(), ANI_CLI_LIMIT, own_player().is_none());
-    let mut end = End::default();
-    let played = follow(child, |l| {
-        if l == PLAYER_STARTS || l.starts_with("VO:") {
-            watch.disarm();
-        }
-        end.hear(l);
-        stream_step(l, step)
-    });
-    watch.disarm();
-    // gone once the player is, which read it at the start
-    if let Some(file) = subs {
-        let _ = fs::remove_file(file);
-    }
-    match played {
-        (true, _) => Ok(end.played()),
-        (false, _) if watch.stalled() => Err("ani-cli didn't answer for a minute".into()),
-        (false, stderr) => Err(last_error(&stderr)),
     }
 }
 
@@ -431,115 +468,6 @@ pub fn can_hold() -> bool {
     own_player().is_none()
 }
 
-/// Runs ani-cli up to where it would start mpv, and keeps what it would start it with.
-fn hold_stream(m: &Media, src: &Source, ep: &str, audio: &str, skip: bool) -> Result<Held, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let (mut cli, subs) = stream_command(m, src, ep, audio, skip);
-    let name = format!(
-        "held-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    );
-    let file = ani::cache_dir().join("probe").join(name);
-    cli.env("ANIHOP_HOLD", &file)
-        // nothing's watched yet
-        .env("ANI_CLI_HIST_DIR", ani::cache_dir().join("probe"));
-    // from here on the subtitles go with it, also when it fails
-    let mut held = Held {
-        args: Vec::new(),
-        subs,
-    };
-    let child = cli.spawn().map_err(|e| format!("ani-cli: {e}"))?;
-    let _listed = Listed::on(&AHEAD, &child);
-    let out = ani::wait_within(child, ANI_CLI_LIMIT).ok_or("ani-cli didn't answer for a minute")?;
-    let args = fs::read(&file);
-    let _ = fs::remove_file(&file);
-    match args {
-        Ok(args) if out.status.success() => {
-            let args = args.split(|b| *b == 0).filter(|a| !a.is_empty());
-            held.args = args
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            Ok(held)
-        }
-        _ => Err(last_error(&out.stderr)),
-    }
-}
-
-/// Starts mpv with what `hold_stream` kept.
-fn play_held(held: &Held, mut up: impl FnMut()) -> Replayed {
-    let child = (Command::new("mpv").args(&held.args))
-        // for the skip script, which asks ani-hop for the times
-        .env("ANIHOP_EXE", ani::exe())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let child = match child {
-        Ok(child) => child,
-        Err(e) => return Replayed::Ended(Err(format!("mpv: {e}"))),
-    };
-    let _player = Listed::on(&PLAYERS, &child);
-    let (mut shown, mut end) = (false, End::default());
-    let played = follow(child, |l| {
-        end.hear(l);
-        player_up(l, &mut || {
-            shown = true;
-            up()
-        })
-    });
-    match played {
-        (true, _) => Replayed::Ended(Ok(end.played())),
-        (false, _) if !shown => Replayed::TooOld,
-        (false, stderr) => Replayed::Ended(Err(last_error(&stderr))),
-    }
-}
-
-/// Ok(true): mpv played it to the end.
-fn play_file(
-    m: &Media,
-    ep: &str,
-    file: &Path,
-    audio: &str,
-    skip: bool,
-    mut up: impl FnMut(),
-) -> Result<bool, String> {
-    let mut mpv = Command::new("mpv");
-    mpv.args(LOUD_MPV)
-        .arg(format!("--force-media-title={} Episode {ep}", m.name()))
-        .args(hwdec_unset().then_some(HWDEC));
-    let vtt = file.with_extension("vtt");
-    if vtt.exists() {
-        mpv.arg(format!("--sub-file={}", vtt.display()));
-        if prefs::hide_subs(audio, ani::is_dub(file)) {
-            mpv.arg("--sub-visibility=no");
-        }
-    }
-    if let Some(mal) = m.id_mal {
-        let last = skip::last_episode(m, &[], ep);
-        mpv.arg(format!("--script={}", ani::skip_script().display()))
-            .args(skip::ask_later(mal, ep, ani::is_dub(file), last, skip))
-            .env("ANIHOP_EXE", ani::exe());
-    }
-    let child = mpv
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("mpv: {e}"))?;
-    let _player = Listed::on(&PLAYERS, &child);
-    let mut end = End::default();
-    let played = follow(child, |l| {
-        end.hear(l);
-        player_up(l, &mut up)
-    });
-    match played {
-        (true, _) => Ok(end.played()),
-        (false, stderr) => Err(last_error(&stderr)),
-    }
-}
-
 fn trailer_command(m: &Media, url: &str) -> Command {
     let mut mpv = Command::new("mpv");
     mpv.arg(format!("--force-media-title={} · Trailer", m.name()))
@@ -559,24 +487,14 @@ fn trailer_command(m: &Media, url: &str) -> Command {
 }
 
 /// Plays a show's trailer URL directly in mpv (which resolves YouTube/Dailymotion via yt-dlp).
-fn play_trailer(m: &Media, url: &str, up: impl FnMut()) -> Result<(), String> {
-    run_trailer(trailer_command(m, url), url, ANI_CLI_LIMIT, up)
-}
-
 fn run_trailer(
     mut mpv: Command,
     url: &str,
     limit: Duration,
     mut up: impl FnMut(),
 ) -> Result<(), String> {
-    let child = mpv
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("mpv: {e}"))?;
-    let _player = Listed::on(&PLAYERS, &child);
-    let watch = Watchdog::start(child.id(), limit, true);
+    let (child, _player) = start(&mut mpv, "mpv", &PLAYERS)?;
+    let watch = Watchdog::start(child.id(), limit);
     let mut out = Vec::new();
     let played = follow(child, |l| {
         if l.contains("[ytdl_hook]") {
@@ -603,45 +521,36 @@ fn unreachable_host(url: &str) -> String {
 /// Turns mpv's ytdl_hook stdout (where yt-dlp errors land) or stderr into a short user message.
 fn trailer_error(url: &str, stdout: &[String], stderr: &[u8]) -> String {
     let err_text = String::from_utf8_lossy(stderr);
-    let offline = |s: &str| {
-        NO_NETWORK.iter().any(|n| s.contains(n))
-            || s.contains("Failed to resolve")
-            || s.contains("Name or service not known")
-            || s.contains("timed out")
-            || s.contains("ConnectTimeoutError")
-    };
+    let signs = [
+        "Failed to resolve",
+        "Name or service not known",
+        "timed out",
+        "ConnectTimeoutError",
+    ];
+    let offline = |s: &str| NO_NETWORK.iter().chain(&signs).any(|n| s.contains(n));
     if stdout.iter().any(|l| offline(l)) || offline(&err_text) {
         return unreachable_host(url);
     }
-    if let Some(msg) = stdout
-        .iter()
-        .find_map(|l| l.split_once("[ytdl_hook] ERROR:").map(|(_, r)| r.trim()))
-    {
+    let error = |l: &String| Some(l.split_once("[ytdl_hook] ERROR:")?.1.trim().to_string());
+    if let Some(msg) = stdout.iter().find_map(error) {
         // strip "[youtube] <id>: " when present, and drop yt-dlp's CLI/cookie advice
         let msg = match msg.strip_prefix('[').and_then(|s| s.split_once("] ")) {
             Some((_, rest)) => match rest.split_once(": ") {
                 Some((id, reason)) if !id.contains(' ') => reason,
                 _ => rest,
             },
-            None => msg,
+            None => &msg,
         };
-        let msg = msg
-            .split(" Use --")
-            .next()
-            .unwrap_or(msg)
-            .split(" See http")
-            .next()
-            .unwrap_or(msg)
-            .trim()
-            .trim_end_matches('.');
+        let msg = [" Use --", " See http"]
+            .iter()
+            .fold(msg, |msg, advice| msg.split(advice).next().unwrap_or(msg));
+        let msg = msg.trim().trim_end_matches('.');
         if !msg.is_empty() {
             return msg.to_string();
         }
     }
-    if stdout
-        .iter()
-        .any(|l| l.contains("youtube-dl failed:") && l.contains("not found"))
-    {
+    let no_ytdl = |l: &String| l.contains("youtube-dl failed:") && l.contains("not found");
+    if stdout.iter().any(no_ytdl) {
         return "yt-dlp not found".into();
     }
     if !err_text.trim().is_empty() {
@@ -664,12 +573,7 @@ fn cast(
     wanted: &dyn Fn() -> bool,
     asked: &dyn Fn(String),
 ) -> Result<(), String> {
-    let on_disk = ani::local_episodes(&ani::folder(m))
-        .into_iter()
-        .find(|e| e.0 == ep);
-    let Some((_, file)) = on_disk else {
-        return Err(NOT_DOWNLOADED.into());
-    };
+    let file = ani::episode_in(&ani::folder(m), ep).ok_or(NOT_DOWNLOADED)?;
     let mut catt = Command::new("catt");
     catt.arg("cast")
         .arg(format!("--title={} Episode {ep}", m.name()));
@@ -679,12 +583,8 @@ fn cast(
         false => catt.arg("--no-subs"),
     };
     // a file, not a pipe: catt goes on writing while the TV plays, maybe after ani-hop quit
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let log = ani::cache_dir()
-        .join("probe")
-        .join(format!("cast-{}-{n}", std::process::id()));
-    let said = fs::create_dir_all(log.parent().unwrap()).and_then(|()| fs::File::create(&log));
+    let log = ani::scratch("cast");
+    let said = fs::create_dir_all(ani::probe_dir()).and_then(|()| fs::File::create(&log));
     let said = said.map_err(|e| e.to_string())?;
     // last, as what comes before it may wait on a sleeping disk
     if !wanted() {

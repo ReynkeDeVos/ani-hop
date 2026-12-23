@@ -1,4 +1,5 @@
 use crate::related::{Link, Linked, Series};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -116,11 +117,14 @@ impl Airing {
     }
 }
 
+pub fn since_1970() -> Duration {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap_or_default()
+}
+
 /// Seconds since 1970.
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    since_1970().as_secs() as i64
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -175,16 +179,36 @@ impl Media {
         }
     }
 
-    /// Its titles as AniList has them, and the other names it goes by.
+    /// Its titles as AniList has them.
+    pub fn own_titles(&self) -> impl Iterator<Item = &String> {
+        let titles = [&self.title.romaji, &self.title.english];
+        titles.into_iter().flatten()
+    }
+
+    /// Those, and the other names it goes by.
     pub fn titles(&self) -> impl Iterator<Item = &String> {
-        let titles = [&self.title.romaji, &self.title.english]
-            .into_iter()
-            .flatten();
-        titles.chain(&self.synonyms)
+        self.own_titles().chain(&self.synonyms)
     }
 
     pub fn on_anilist(&self) -> bool {
         self.id < ANI_CLI_ONLY
+    }
+
+    /// Out completely.
+    pub fn finished(&self) -> bool {
+        self.status.as_deref() == Some("FINISHED")
+    }
+
+    /// How many episodes it has, once that can't change anymore.
+    pub fn final_count(&self) -> Option<usize> {
+        self.episodes
+            .filter(|_| self.finished())
+            .map(|n| n as usize)
+    }
+
+    /// How many episodes it has, "?" while that's unknown.
+    pub fn total(&self) -> String {
+        self.episodes.map_or("?".into(), |n| n.to_string())
     }
 
     pub fn trailer_url(&self) -> Option<String> {
@@ -359,6 +383,15 @@ fn episode_info(v: &Value) -> HashMap<String, EpInfo> {
     .collect()
 }
 
+/// What a JSON list holds, nothing if it isn't one.
+fn each(list: &Value) -> impl Iterator<Item = &Value> {
+    list.as_array().into_iter().flatten()
+}
+
+fn parsed<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
+    T::deserialize(v).map_err(|e| e.to_string())
+}
+
 /// Until when AniList asked us to hold off; every API call waits for it.
 static PAUSED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -399,9 +432,7 @@ impl Client {
                 .send_json(&body)
                 .map_err(|_| "Can't reach AniList".to_string())?;
             let num = |k: &str| res.headers().get(k)?.to_str().ok()?.parse::<u64>().ok();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let now = since_1970().as_secs();
             let status = res.status().as_u16();
             let (retry, left, reset) = (
                 num("retry-after"),
@@ -455,7 +486,7 @@ impl Client {
             &q,
             json!({ "sort": [sort], "search": search, "page": page }),
         )?;
-        serde_json::from_value(d["Page"]["media"].clone()).map_err(|e| e.to_string())
+        parsed(&d["Page"]["media"])
     }
 
     /// AniList's best matches for `query`, then the ones for it `folded`: AniList finds no
@@ -484,9 +515,7 @@ impl Client {
         let mut all = Vec::new();
         for ids in ids.chunks(PER_PAGE) {
             let d = self.gql(&q, json!({ "ids": ids }))?;
-            let page: Vec<Media> =
-                serde_json::from_value(d["Page"]["media"].clone()).map_err(|e| e.to_string())?;
-            all.extend(page);
+            all.extend(parsed::<Vec<Media>>(&d["Page"]["media"])?);
         }
         Ok(all)
     }
@@ -498,19 +527,13 @@ impl Client {
                  lists {{ entries {{ media {{ {MEDIA} }} }} }} }} }}"
         );
         let d = self.gql(&q, json!({ "user": user, "status": status }))?;
-        let lists = d["MediaListCollection"]["lists"]
-            .as_array()
-            .into_iter()
-            .flatten();
+        let lists = each(&d["MediaListCollection"]["lists"]);
         // a show in a custom list comes again in its status list
         let mut seen = HashSet::new();
         lists
-            .flat_map(|l| l["entries"].as_array().into_iter().flatten())
-            .map(|e| serde_json::from_value(e["media"].clone()).map_err(|e| e.to_string()))
-            .filter(|r: &Result<Media, String>| match r {
-                Ok(m) => seen.insert(m.id),
-                Err(_) => true,
-            })
+            .flat_map(|l| each(&l["entries"]))
+            .map(|e| parsed(&e["media"]))
+            .filter(|r: &Result<Media, String>| r.as_ref().map_or(true, |m| seen.insert(m.id)))
             .collect()
     }
 
@@ -521,18 +544,14 @@ impl Client {
             "query($id: Int) {{ Media(id: $id) {{ relations {{ edges {{ relationType node {{ type {MEDIA} }} }} }} }} }}"
         );
         let d = self.gql(&q, json!({ "id": id }))?;
-        let mut edges = d["Media"]["relations"]["edges"]
-            .as_array()
-            .into_iter()
-            .flatten();
+        let mut edges = each(&d["Media"]["relations"]["edges"]);
         let next = edges.find(|e| {
             let n = &e["node"];
             e["relationType"] == "SEQUEL"
                 && n["type"] == "ANIME"
                 && matches!(n["format"].as_str(), Some("TV" | "TV_SHORT" | "ONA"))
         });
-        next.map(|e| serde_json::from_value(e["node"].clone()).map_err(|e| e.to_string()))
-            .transpose()
+        next.map(|e| parsed(&e["node"])).transpose()
     }
 
     /// The shows `ids` with what each one links to, through which a series is walked.
@@ -570,8 +589,8 @@ impl Client {
 impl crate::entries::AniList for Client {
     fn entry(&self, media: u64) -> Result<Option<Entry>, String> {
         let q = "query($id: Int) { Media(id: $id) { mediaListEntry { id status progress } } }";
-        let mut d = self.gql(q, json!({ "id": media }))?;
-        serde_json::from_value(d["Media"]["mediaListEntry"].take()).map_err(|e| e.to_string())
+        let d = self.gql(q, json!({ "id": media }))?;
+        parsed(&d["Media"]["mediaListEntry"])
     }
 
     fn save(
@@ -591,7 +610,7 @@ impl crate::entries::AniList for Client {
             vars["progress"] = json!(p);
         }
         let d = self.gql(q, vars)?;
-        serde_json::from_value(d["SaveMediaListEntry"].clone()).map_err(|e| e.to_string())
+        parsed(&d["SaveMediaListEntry"])
     }
 
     fn remove(&self, entry: u64) -> Result<(), String> {
@@ -600,41 +619,36 @@ impl crate::entries::AniList for Client {
     }
 }
 
+/// The links worth following. The others only share a character (One Piece has Dragon Ball Z).
+const FOLLOWED: [&str; 9] = [
+    "PREQUEL",
+    "SEQUEL",
+    "PARENT",
+    "SIDE_STORY",
+    "SUMMARY",
+    "ALTERNATIVE",
+    "SPIN_OFF",
+    "COMPILATION",
+    "CONTAINS",
+];
+
 /// The shows in an answer to `Client::linked`, each with the links worth following: not a
-/// manga it adapts, a music video, an adult show (which ani-cli can't play), or one that only
-/// shares a character (One Piece has Dragon Ball Z).
+/// manga it adapts, a music video, or an adult show (which ani-cli can't play).
 fn linked_shows(d: &Value) -> Result<Vec<Linked>, String> {
-    let media = d["Page"]["media"].as_array().into_iter().flatten();
-    media
+    each(&d["Page"]["media"])
         .map(|m| {
-            let show: Media = serde_json::from_value(m.clone()).map_err(|e| e.to_string())?;
-            let edges = m["relations"]["edges"].as_array().into_iter().flatten();
-            let links = edges
-                .filter(|e| {
-                    let n = &e["node"];
-                    let wanted = matches!(
-                        e["relationType"].as_str(),
-                        Some(
-                            "PREQUEL"
-                                | "SEQUEL"
-                                | "PARENT"
-                                | "SIDE_STORY"
-                                | "SUMMARY"
-                                | "ALTERNATIVE"
-                                | "SPIN_OFF"
-                                | "COMPILATION"
-                                | "CONTAINS"
-                        )
-                    );
-                    wanted && n["type"] == "ANIME" && n["format"] != "MUSIC" && n["isAdult"] != true
-                })
-                .filter_map(|e| {
-                    Some(Link {
-                        relation: e["relationType"].as_str()?.to_string(),
-                        to: e["node"]["id"].as_u64().filter(|to| *to != show.id)?,
-                    })
-                })
-                .collect();
+            let show: Media = parsed(m)?;
+            let link = |e: &Value| {
+                let (relation, n) = (e["relationType"].as_str()?, &e["node"]);
+                let wanted = FOLLOWED.contains(&relation)
+                    && n["type"] == "ANIME"
+                    && n["format"] != "MUSIC"
+                    && n["isAdult"] != true;
+                let to = n["id"].as_u64().filter(|to| wanted && *to != show.id)?;
+                let relation = relation.to_string();
+                Some(Link { relation, to })
+            };
+            let links = each(&m["relations"]["edges"]).filter_map(link).collect();
             Ok(Linked { show, links })
         })
         .collect()
@@ -657,11 +671,9 @@ fn follow_sequels(
     while end < last && parts.len() < 8 {
         let id = parts.last().map_or(m.id, |p| p.1.id);
         let Some(next) = sequel(id)? else { break };
-        let (Some("FINISHED"), Some(n)) = (next.status.as_deref(), next.episodes) else {
-            break;
-        };
+        let Some(n) = next.final_count() else { break };
         let before = end;
-        end = before + n;
+        end = before + n as u32;
         parts.push((before, next));
     }
     if end != last {

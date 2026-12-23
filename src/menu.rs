@@ -1,6 +1,6 @@
 //! fzf-style list: type to filter (fzf syntax via nucleo), tab to mark, enter to accept.
 
-use crate::ui::fit;
+use crate::ui::{fit, graphemes, width};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -41,6 +41,11 @@ impl Item {
             short: String::new(),
             rating: None,
         }
+    }
+
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = group.into();
+        self
     }
 }
 
@@ -96,10 +101,6 @@ fn word_before(q: &str, at: usize, word: fn(char) -> bool) -> usize {
     start.map_or(0, |s| *s)
 }
 
-fn word_start(q: &str, at: usize) -> usize {
-    word_before(q, at, char::is_alphanumeric)
-}
-
 /// Where the word at or after `at` ends.
 fn word_end(q: &str, at: usize) -> usize {
     let stops = stops(q);
@@ -150,9 +151,7 @@ impl Menu {
     pub fn set_items(&mut self, items: Vec<Item>) {
         let keep = self.current().map(|i| i.key.clone());
         // marks stay with their items, wherever those move to
-        let marked: Vec<String> = self
-            .marked
-            .iter()
+        let marked: Vec<String> = (self.marked.iter())
             .map(|&i| self.items[i].key.clone())
             .collect();
         self.items = items;
@@ -166,11 +165,8 @@ impl Menu {
     }
 
     pub fn select_key(&mut self, key: &str) {
-        if let Some(pos) = self
-            .matches
-            .iter()
-            .position(|(i, _)| self.items[*i].key == key)
-        {
+        let mut keys = self.matches.iter().map(|(i, _)| &self.items[*i].key);
+        if let Some(pos) = keys.position(|k| k == key) {
             self.state.select(Some(pos));
         }
     }
@@ -256,6 +252,12 @@ impl Menu {
         }
     }
 
+    /// The keys of `selection`.
+    pub fn picked(&self) -> Vec<String> {
+        let selection = self.selection().into_iter();
+        selection.map(|i| self.items[i].key.clone()).collect()
+    }
+
     fn step(&mut self, delta: isize) {
         let n = self.matches.len() as isize;
         if n == 0 {
@@ -287,17 +289,6 @@ impl Menu {
         }
     }
 
-    fn back_one(&self) -> usize {
-        let stops = stops(&self.query);
-        stops.into_iter().rfind(|&s| s < self.at).unwrap_or(0)
-    }
-
-    fn on_one(&self) -> usize {
-        let stops = stops(&self.query);
-        let next = stops.into_iter().find(|&s| s > self.at);
-        next.unwrap_or(self.query.len())
-    }
-
     /// Whether there's text on screen for the keys to edit.
     pub fn typed(&self) -> bool {
         !self.hidden && !self.query.is_empty()
@@ -313,9 +304,9 @@ impl Menu {
     /// room at most; the column after `room` stays free for the cursor at the end.
     pub fn prompt(&self, room: usize) -> (String, String) {
         let (before, after) = self.query.split_at(self.at);
-        let follows = Span::raw(after).width().min(room / 3);
+        let follows = width(after).min(room / 3);
         let before = fit_start(before, room - follows);
-        let left = room + 1 - Span::raw(&before).width();
+        let left = room + 1 - width(&before);
         (before, fit(after.to_string(), left))
     }
 
@@ -323,24 +314,29 @@ impl Menu {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let (at, end, typed) = (self.at, self.query.len(), self.typed());
+        let stops = stops(&self.query);
+        let back_one = stops.iter().copied().rfind(|&s| s < at).unwrap_or(0);
+        let on_one = stops.into_iter().find(|&s| s > at).unwrap_or(end);
+        let word_start = word_before(&self.query, at, char::is_alphanumeric);
+        let word_end = word_end(&self.query, at);
         // The word keys as readline and fzf have them. While there's text the keys a list uses
         // too only edit it, so holding one down can't run into the list. Ghostty on a Mac sends
         // cmd+← → ⌫ as ^a ^e ^u and option+← → as alt+b alt+f, and everywhere ctrl+⌫ as ^h
         match k.code {
             KeyCode::Enter => return Some(Act::Accept),
             KeyCode::Char('l') if ctrl => return Some(Act::Accept),
-            KeyCode::Char('h') if ctrl && typed => self.cut(word_start(&self.query, at), at),
+            KeyCode::Char('h') if ctrl && typed => self.cut(word_start, at),
             KeyCode::Char('h') if ctrl => return Some(Act::Back),
             KeyCode::Left if !typed => return Some(Act::Back),
-            KeyCode::Left if ctrl || alt => self.at = word_start(&self.query, at),
-            KeyCode::Char('b') if alt => self.at = word_start(&self.query, at),
-            KeyCode::Left => self.at = self.back_one(),
-            KeyCode::Char('b') if ctrl => self.at = self.back_one(),
+            KeyCode::Left if ctrl || alt => self.at = word_start,
+            KeyCode::Char('b') if alt => self.at = word_start,
+            KeyCode::Left => self.at = back_one,
+            KeyCode::Char('b') if ctrl => self.at = back_one,
             KeyCode::Right if !typed => return Some(Act::Accept),
-            KeyCode::Right if ctrl || alt => self.at = word_end(&self.query, at),
-            KeyCode::Char('f') if alt => self.at = word_end(&self.query, at),
-            KeyCode::Right => self.at = self.on_one(),
-            KeyCode::Char('f') if ctrl => self.at = self.on_one(),
+            KeyCode::Right if ctrl || alt => self.at = word_end,
+            KeyCode::Char('f') if alt => self.at = word_end,
+            KeyCode::Right => self.at = on_one,
+            KeyCode::Char('f') if ctrl => self.at = on_one,
             KeyCode::Esc if end > 0 => self.edit(String::clear),
             KeyCode::Esc => return Some(Act::Back),
             KeyCode::Up => self.step(-1),
@@ -377,12 +373,12 @@ impl Menu {
             }
             KeyCode::Char('u') if ctrl => self.cut(0, at),
             KeyCode::Char('w') if ctrl => self.cut(word_before(&self.query, at, spaced), at),
-            KeyCode::Backspace if ctrl || alt => self.cut(word_start(&self.query, at), at),
-            KeyCode::Backspace => self.cut(self.back_one(), at),
-            KeyCode::Delete if ctrl || alt => self.cut(at, word_end(&self.query, at)),
-            KeyCode::Char('d') if alt => self.cut(at, word_end(&self.query, at)),
-            KeyCode::Delete => self.cut(at, self.on_one()),
-            KeyCode::Char('d') if ctrl => self.cut(at, self.on_one()),
+            KeyCode::Backspace if ctrl || alt => self.cut(word_start, at),
+            KeyCode::Backspace => self.cut(back_one, at),
+            KeyCode::Delete if ctrl || alt => self.cut(at, word_end),
+            KeyCode::Char('d') if alt => self.cut(at, word_end),
+            KeyCode::Delete => self.cut(at, on_one),
+            KeyCode::Char('d') if ctrl => self.cut(at, on_one),
             KeyCode::Char(c) if !ctrl => self.put(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
@@ -422,18 +418,14 @@ impl Menu {
     /// The text changed, with the cursor at `at`, or after what that's now inside of: two
     /// halves of a flag join into one.
     fn changed(&mut self, at: usize) {
-        let stops = stops(&self.query);
-        self.at = stops
-            .into_iter()
-            .find(|&s| s >= at)
-            .unwrap_or(self.query.len());
+        let mut stops = stops(&self.query).into_iter();
+        self.at = stops.find(|&s| s >= at).unwrap_or(self.query.len());
         self.filter();
     }
 }
 
 /// `s` cut to `room` columns as `fit` cuts it, but at its start: "…the end".
 fn fit_start(s: &str, room: usize) -> String {
-    let width = |s: &str| Span::raw(s).width();
     if width(s) <= room {
         return s.to_string();
     }
@@ -441,14 +433,11 @@ fn fit_start(s: &str, room: usize) -> String {
     if room == 0 {
         return String::new();
     }
-    let span = Span::raw(s);
-    let graphemes: Vec<&str> = (span.styled_graphemes(Style::new()))
-        .map(|g| g.symbol)
-        .collect();
+    let graphemes = graphemes(s);
     let (mut start, mut used) = (graphemes.len(), 1); // the "…"
-    while start > 0 && used + width(graphemes[start - 1]) <= room {
+    while start > 0 && used + width(&graphemes[start - 1]) <= room {
         start -= 1;
-        used += width(graphemes[start]);
+        used += width(&graphemes[start]);
     }
     format!("…{}", graphemes[start..].concat())
 }
