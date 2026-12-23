@@ -122,27 +122,35 @@ pub enum ShowRow {
 }
 
 impl ShowRow {
-    const KEYS: [(ShowRow, &str); 10] = [
-        (ShowRow::Next, "next"),
-        (ShowRow::Episodes, "play"),
-        (ShowRow::Downloads, "download"),
-        (ShowRow::Status, "status"),
-        (ShowRow::Watched, "watched"),
-        (ShowRow::Playback, "playback"),
-        (ShowRow::Source, "source"),
-        (ShowRow::Trailer, "trailer"),
-        (ShowRow::AniList, "web"),
-        (ShowRow::Related, "related"),
-    ];
-
-    pub fn key(self) -> &'static str {
-        let row = Self::KEYS.iter().find(|k| k.0 == self);
-        row.map_or("", |k| k.1)
+    pub const fn key(self) -> &'static str {
+        match self {
+            ShowRow::Next => "next",
+            ShowRow::Episodes => "play",
+            ShowRow::Downloads => "download",
+            ShowRow::Status => "status",
+            ShowRow::Watched => "watched",
+            ShowRow::Playback => "playback",
+            ShowRow::Source => "source",
+            ShowRow::Trailer => "trailer",
+            ShowRow::AniList => "web",
+            ShowRow::Related => "related",
+        }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        let row = Self::KEYS.iter().find(|k| k.1 == key);
-        row.map(|k| k.0)
+        match key {
+            "next" => Some(ShowRow::Next),
+            "play" => Some(ShowRow::Episodes),
+            "download" => Some(ShowRow::Downloads),
+            "status" => Some(ShowRow::Status),
+            "watched" => Some(ShowRow::Watched),
+            "playback" => Some(ShowRow::Playback),
+            "source" => Some(ShowRow::Source),
+            "trailer" => Some(ShowRow::Trailer),
+            "web" => Some(ShowRow::AniList),
+            "related" => Some(ShowRow::Related),
+            _ => None,
+        }
     }
 
     pub const fn verb(self) -> &'static str {
@@ -1021,7 +1029,7 @@ impl App {
             Action::Download(get) => {
                 // paused with something held, not just a pause left over from an emptied queue
                 let s = self.downloads.snapshot();
-                let going = match s.pending > s.going() {
+                let going = match s.paused && s.pending > 0 {
                     true => " · resuming downloads",
                     false => "",
                 };

@@ -1160,7 +1160,7 @@ fn episode_file(path: &Path) -> Option<(String, bool)> {
     Some((ep.to_string(), false))
 }
 
-/// Downloaded episodes as (episode, file).
+/// Downloaded episodes as (episode, file), in no particular order.
 pub fn local_episodes(dir: &Path) -> Vec<(String, PathBuf)> {
     let finished = episode_files(dir).filter(|f| f.2);
     finished.map(|(path, ep, _)| (ep, path)).collect()

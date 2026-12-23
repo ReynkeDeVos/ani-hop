@@ -382,7 +382,7 @@ pub fn deletes_hint(bytes: Option<u64>) -> String {
 /// A held download's row: how far it got ("45% · 2m left", "93%"), without the stale speed of
 /// its last line, when that's kept (yt-dlp; ffmpeg starts over).
 pub fn paused(n: &Now) -> String {
-    let percent = || {
+    let percent = || -> Option<f64> {
         n.text
             .split_whitespace()
             .next()?
@@ -391,7 +391,7 @@ pub fn paused(n: &Now) -> String {
             .ok()
     };
     match percent().filter(|_| n.resumes) {
-        Some(p) => format!("‖ paused {}%", f64::floor(p)),
+        Some(p) => format!("‖ paused {}%", p as u32),
         None => "‖ paused".into(),
     }
 }
