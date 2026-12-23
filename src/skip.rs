@@ -41,6 +41,12 @@ pub struct Times {
     ed: Option<Span>,
 }
 
+/// Whether `ep` can go into a URL and an option of mpv's, which a comma would end: it comes from
+/// ani-cli, which got it from the provider's page.
+fn numbered(ep: &str) -> bool {
+    !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 fn base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0);
@@ -144,11 +150,10 @@ fn merged(provider: Times, aniskip: impl FnOnce() -> Times) -> Times {
 }
 
 pub fn times(mal: u64, ep: &str, dub: bool) -> Times {
-    // goes into URLs, and comes from ani-cli, which got it from the provider's page
-    if ep.is_empty() || !ep.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if !numbered(ep) {
         return Times::default();
     }
-    let mode = if dub { "dub" } else { "sub" };
+    let mode = ani::mode(dub);
     // shortcut: knows by name the one server ani-cli reads, so if that changes, AniSkip is what's
     // left; follow it when it does
     let page = format!("https://zokoanime.video/stream/mal/{mal}/{ep}/{mode}");
@@ -252,8 +257,7 @@ pub fn json_for_script(mal: &str, ep: &str, dub: bool, last: bool, jump: bool) -
 /// for them: the chapters arrive a moment later, and the jumps with them. Whether to jump is
 /// decided now, so an episode fetched ahead keeps what it was fetched with.
 pub fn ask_later(mal: u64, ep: &str, dub: bool, last: bool, jump: bool) -> Option<String> {
-    // a comma would end the option, and it goes into URLs
-    if ep.is_empty() || !ep.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if !numbered(ep) {
         return None;
     }
     let yes = |on: bool| if on { "yes" } else { "no" };

@@ -77,6 +77,7 @@ impl Lookup {
 
 /// The sources known for shows: from earlier sessions, so menus and playback don't wait for
 /// ani-cli, or checked in this one; and the lookups running for them.
+#[derive(Default)]
 pub struct Sources {
     known: HashMap<u64, Source>,
     /// when each was last checked: the provider's order can shift while ani-hop stays open
@@ -107,10 +108,8 @@ impl Sources {
         let picks = overrides();
         Sources {
             known: agreeing(ani::read_json(&resolved_path()), &picks),
-            checked: HashMap::new(),
-            asked: HashMap::new(),
-            tickets: 0,
             picked: (picks.keys()).filter_map(|id| id.parse().ok()).collect(),
+            ..Default::default()
         }
     }
 
@@ -119,10 +118,7 @@ impl Sources {
     pub fn knowing(known: HashMap<u64, Source>) -> Sources {
         Sources {
             known,
-            checked: HashMap::new(),
-            asked: HashMap::new(),
-            tickets: 0,
-            picked: HashSet::new(),
+            ..Default::default()
         }
     }
 
@@ -156,7 +152,7 @@ impl Sources {
 
     /// How to get a usable source for the show.
     pub fn lookup(&self, id: u64) -> Lookup {
-        match self.known.get(&id) {
+        match self.get(id) {
             Some(s) if self.checked(id) => Lookup::Ready(s.clone()),
             Some(s) => Lookup::Check(s.clone()),
             None => Lookup::Resolve,
@@ -312,8 +308,7 @@ fn probe(args: &[&str]) -> Result<Option<(String, Vec<String>)>, String> {
         .env("ANI_CLI_MODE", "sub")
         .env("ANI_CLI_HIST_DIR", ani::probe_dir());
     // whatever waits in line behind this mustn't wait for good
-    let res =
-        ani::output_within(&mut cli, PROBE_LIMIT).ok_or("ani-cli didn't answer for a minute")?;
+    let res = ani::output_within(&mut cli, ani::ANI_CLI_LIMIT).ok_or(ani::NO_ANSWER)?;
     match fs::read_to_string(&out) {
         Ok(text) => {
             let _ = fs::remove_file(&out);
@@ -326,8 +321,6 @@ fn probe(args: &[&str]) -> Result<Option<(String, Vec<String>)>, String> {
     }
 }
 
-const PROBE_LIMIT: Duration = Duration::from_secs(60);
-
 /// What a search found: provider titles, and the episodes if there was just one hit.
 type Hits = (Vec<String>, Option<Vec<String>>);
 
@@ -338,13 +331,10 @@ pub fn search(query: &str) -> Result<Hits, String> {
         return Err("No results found!".into());
     }
     match probe(&[&ani::plain(query)])? {
-        Some((p, lines)) if p.starts_with("Select anime") => Ok((
-            lines
-                .iter()
-                .map(|l| l.split_once(' ').map_or(l.as_str(), |(_, t)| t).to_string())
-                .collect(),
-            None,
-        )),
+        Some((p, lines)) if p.starts_with("Select anime") => {
+            let title = |l: String| l.split_once(' ').map(|(_, t)| t.to_string()).unwrap_or(l);
+            Ok((lines.into_iter().map(title).collect(), None))
+        }
         Some((_, eps)) => Ok((vec![query.to_string()], Some(eps))),
         None => Ok((vec![query.to_string()], Some(vec!["1".into()]))),
     }
@@ -453,13 +443,11 @@ fn title_key(s: &str) -> String {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !matches!(*w, "" | "season" | "part" | "cour" | "the" | "tv"))
         .map(|w| {
-            match w
-                .strip_suffix(['t', 'd', 'h'])
-                .and_then(|w| w.strip_suffix(['s', 'n', 'r', 't']))
-            {
-                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => n,
-                _ => w,
-            }
+            // "2nd" is "2"
+            let n = (w.strip_suffix(['t', 'd', 'h']))
+                .and_then(|w| w.strip_suffix(['s', 'n', 'r', 't']));
+            n.filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(w)
         })
         .collect()
 }
@@ -471,10 +459,8 @@ fn title_key(s: &str) -> String {
 fn closeness(m: &Media, hits: &[String]) -> Vec<Option<usize>> {
     let names: Vec<&String> = m.titles().collect();
     let spelled = |s: &str| {
-        s.to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        let s = s.to_lowercase();
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let spellings: HashSet<String> = names.iter().map(|t| spelled(t)).collect();
     let titles: Vec<String> = (names.iter())
@@ -486,9 +472,7 @@ fn closeness(m: &Media, hits: &[String]) -> Vec<Option<usize>> {
             return Some(0);
         }
         let h = title_key(h);
-        let near = titles
-            .iter()
-            .filter(|t| h.contains(t.as_str()) || t.contains(h.as_str()));
+        let near = (titles.iter()).filter(|t| h.contains(t.as_str()) || t.contains(&h));
         near.map(|t| 1 + t.len().abs_diff(h.len())).min()
     };
     hits.iter().map(close).collect()
@@ -498,12 +482,10 @@ fn closeness(m: &Media, hits: &[String]) -> Vec<Option<usize>> {
 /// closest title that contains one of AniList's (or is contained), else none.
 fn best_matches(m: &Media, hits: &[String]) -> Vec<usize> {
     let scores = closeness(m, hits);
-    match scores.iter().flatten().min() {
-        Some(best) => (0..hits.len())
-            .filter(|&i| scores[i] == Some(*best))
-            .collect(),
-        None => Vec::new(),
-    }
+    let best = scores.iter().flatten().min();
+    (0..hits.len())
+        .filter(|&i| best.is_some() && scores[i].as_ref() == best)
+        .collect()
 }
 
 /// Searches `queries` in turn up to the first whose hits have one of `m`'s titles, as one can
@@ -563,6 +545,7 @@ enum Pick {
 }
 
 impl Pick {
+    /// The search, the provider title and which of the entries with it.
     fn parts(self) -> (String, String, usize) {
         match self {
             Pick::Nth(q, t, n) => (q, t, n),
@@ -604,20 +587,14 @@ pub fn default_query(m: &Media) -> String {
     if let Some(at) = &m.ani_cli {
         return at.query.clone();
     }
-    m.title
-        .romaji
-        .clone()
-        .or(m.title.english.clone())
-        .unwrap_or_default()
+    m.own_titles().next().cloned().unwrap_or_default()
 }
 
 /// What ani-cli searches for `query`, typed to change `m`'s source: a nickname AniList knows
 /// it by ("aot", "fmab") is its title, as the provider finds another show for one, or none.
 pub fn source_query(m: &Media, query: &str) -> String {
-    let nickname = m
-        .synonyms
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(query.trim()));
+    let query_is = |s: &String| s.eq_ignore_ascii_case(query.trim());
+    let nickname = m.synonyms.iter().any(query_is);
     match m.title.english.as_ref().or(m.title.romaji.as_ref()) {
         Some(title) if nickname => title.clone(),
         _ => query.to_string(),
@@ -636,12 +613,9 @@ fn by_count(
     mut episodes: impl FnMut(&str, usize) -> Result<Vec<String>, String>,
 ) -> Option<Source> {
     // not "Re:Zero"'s "Re"
-    let titles = [&m.title.romaji, &m.title.english].into_iter().flatten();
+    let titles = m.own_titles().filter_map(|t| t.split_once(": "));
     let mut tried = HashSet::new();
-    for short in titles
-        .filter_map(|t| t.split_once(": "))
-        .map(|(s, _)| s.trim())
-    {
+    for short in titles.map(|(s, _)| s.trim()) {
         if short.is_empty() || !tried.insert(short) {
             continue;
         }
@@ -652,9 +626,10 @@ fn by_count(
         let mut near: Vec<usize> = (0..hits.len()).filter(|&i| close[i].is_some()).collect();
         near.sort_by_key(|&i| close[i]);
         for i in near.into_iter().take(3) {
-            match episodes(short, i + 1) {
-                Ok(eps) if eps.len() == n => return Some(Source::at(short, &hits, i + 1, eps)),
-                _ => {}
+            if let Ok(eps) = episodes(short, i + 1)
+                && eps.len() == n
+            {
+                return Some(Source::at(short, &hits, i + 1, eps));
             }
         }
     }
@@ -664,9 +639,7 @@ fn by_count(
 /// A finished show's source by `by_count`, when its search found a single hit with `eps`, of
 /// another length than the show's; none for a source picked by hand.
 fn recount(m: &Media, eps: &[String]) -> Option<Source> {
-    let n = m
-        .episodes
-        .filter(|_| m.status.as_deref() == Some("FINISHED"))? as usize;
+    let n = m.final_count()?;
     if eps.len() == n || by_hand(m.id) {
         return None;
     }
@@ -723,34 +696,24 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
             return Ok(Source::at(&at.query, &hits, 1, eps));
         }
         if let Some(index) = position(at, &hits) {
-            return Ok(Source::at(
-                &at.query,
-                &hits,
-                index,
-                episodes(&at.query, index)?,
-            ));
+            let eps = episodes(&at.query, index)?;
+            return Ok(Source::at(&at.query, &hits, index, eps));
         }
         // gone, or picked as a single hit whose title ani-cli never showed: match titles below
         found = Some((at.query.clone(), (hits, None)));
     }
     // provider search chokes on some symbols (HUNTER×HUNTER), so fall back to plainer queries
     let plain = |t: &String| {
-        t.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+        let words = t.split(|c: char| !c.is_alphanumeric());
+        let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+        words.join(" ")
     };
     let mut queries: Vec<String> = match &saved {
         Some((q, ..)) => vec![q.clone()],
         None if picked.is_some() => Vec::new(), // searched above
-        None => [
-            m.title.romaji.clone(),
-            m.title.english.clone(),
-            m.title.romaji.as_ref().map(plain),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
+        None => (m.own_titles().cloned())
+            .chain(m.title.romaji.as_ref().map(plain))
+            .collect(),
     };
     let mut seen = HashSet::new();
     queries.retain(|q| seen.insert(q.clone()));
@@ -778,13 +741,10 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
         candidates.push(0); // nothing close: trust the provider's ranking
     }
     // same title twice (HUNTER×HUNTER 1999/2011): a finished show's episode count decides
-    let want = m
-        .episodes
-        .filter(|_| m.status.as_deref() == Some("FINISHED"));
     let mut pick = None;
     for &i in candidates.iter().take(3) {
         let eps = episodes(&query, i + 1)?;
-        let fits = want.is_none_or(|n| eps.len() == n as usize);
+        let fits = m.final_count().is_none_or(|n| eps.len() == n);
         if pick.is_none() || fits {
             pick = Some((i, eps));
         }

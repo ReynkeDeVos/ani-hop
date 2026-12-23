@@ -1,7 +1,7 @@
 //! Concrete playback adapter: runs ani-cli, mpv, yt-dlp (via mpv) and catt, tracks open
 //! player processes so quitting closes them, and detects whether an episode played to the end.
 
-use crate::ani::{self, ANI_CLI_LIMIT, NO_NETWORK, ani_cli, follow, last_error, plain};
+use crate::ani::{self, ANI_CLI_LIMIT, NO_ANSWER, NO_NETWORK, ani_cli, follow, last_error, plain};
 use crate::anilist::Media;
 use crate::playback::{OPENING, Player};
 use crate::prefs;
@@ -32,9 +32,6 @@ pub(crate) const LOUD_MPV: [&str; 5] = [
     "--msg-level=cplayer=info,statusline=status",
     SAY_LEFT,
 ];
-
-/// Why nothing plays when ANI_CLI_LIMIT is up.
-const NO_ANSWER: &str = "ani-cli didn't answer for a minute";
 
 /// Why `cast` didn't: the episode isn't downloaded.
 pub const NOT_DOWNLOADED: &str = "not downloaded";
@@ -71,10 +68,8 @@ pub fn player_open() -> bool {
 
 /// Closes the players, as ani-hop quits: nothing would be left to ask about saving the episode.
 pub fn close_players() {
-    let all: Vec<u32> = [&PLAYERS, &AHEAD]
-        .into_iter()
-        .flat_map(|list| pids(list).drain(..).collect::<Vec<_>>())
-        .collect();
+    let mut all = std::mem::take(&mut *pids(&PLAYERS));
+    all.append(&mut pids(&AHEAD));
     all.into_iter().for_each(ani::end);
 }
 
@@ -534,17 +529,15 @@ fn trailer_error(url: &str, stdout: &[String], stderr: &[u8]) -> String {
     if stdout.iter().any(|l| offline(l)) || offline(&err_text) {
         return unreachable_host(url);
     }
-    if let Some(msg) = stdout
-        .iter()
-        .find_map(|l| l.split_once("[ytdl_hook] ERROR:").map(|(_, r)| r.trim()))
-    {
+    let error = |l: &String| Some(l.split_once("[ytdl_hook] ERROR:")?.1.trim().to_string());
+    if let Some(msg) = stdout.iter().find_map(error) {
         // strip "[youtube] <id>: " when present, and drop yt-dlp's CLI/cookie advice
         let msg = match msg.strip_prefix('[').and_then(|s| s.split_once("] ")) {
             Some((_, rest)) => match rest.split_once(": ") {
                 Some((id, reason)) if !id.contains(' ') => reason,
                 _ => rest,
             },
-            None => msg,
+            None => &msg,
         };
         let msg = [" Use --", " See http"]
             .iter()
@@ -554,10 +547,8 @@ fn trailer_error(url: &str, stdout: &[String], stderr: &[u8]) -> String {
             return msg.to_string();
         }
     }
-    if stdout
-        .iter()
-        .any(|l| l.contains("youtube-dl failed:") && l.contains("not found"))
-    {
+    let no_ytdl = |l: &String| l.contains("youtube-dl failed:") && l.contains("not found");
+    if stdout.iter().any(no_ytdl) {
         return "yt-dlp not found".into();
     }
     if !err_text.trim().is_empty() {

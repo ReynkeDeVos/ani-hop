@@ -216,37 +216,32 @@ impl Entries {
     /// Takes a write's answer: AniList's Entry now, for every reader, and what to say. None
     /// for an earlier login's write, which changes nothing here.
     pub fn finish(&mut self, done: Done) -> Option<Notice> {
-        if let Some(i) = self
-            .saving
-            .iter()
-            .position(|id| *id == done.change.show().id)
-        {
+        let id = done.change.show().id;
+        if let Some(i) = self.saving.iter().position(|s| *s == id) {
             self.saving.swap_remove(i);
         }
         if done.login != self.login {
             return None;
         }
         let m = done.change.show();
-        let name = m.name();
-        let total = m.episodes.map_or("?".into(), |t| t.to_string());
-        let (entry, notice) = match done.res {
+        let (name, total) = (m.name(), m.total());
+        let (entry, text, error) = match done.res {
             Err(e) => {
                 let not = match done.change {
                     Change::Remove(..) => "not removed",
                     _ => "not saved",
                 };
-                let text = format!("{name} {not} · {e}");
-                return Some(notice(text, true, None));
+                return Some(Notice {
+                    text: format!("{name} {not} · {e}"),
+                    error: true,
+                    closes: None,
+                });
             }
-            Ok(Answer::Saved(entry)) => {
-                let text = match &entry {
-                    Some(e) => {
-                        let list = crate::list_label(&e.status);
-                        format!("Saved {name} · {list} · {}/{total}", e.progress)
-                    }
-                    None => format!("Removed {name} from your list"),
-                };
-                (entry, notice(text, false, Some(m.id)))
+            Ok(Answer::Saved(None)) => (None, format!("Removed {name} from your list"), false),
+            Ok(Answer::Saved(Some(e))) => {
+                let list = crate::list_label(&e.status);
+                let text = format!("Saved {name} · {list} · {}/{total}", e.progress);
+                (Some(e), text, false)
             }
             // what's on screen was old: AniList's Entry, and lists that refresh
             Ok(Answer::Moved(entry)) => {
@@ -259,17 +254,21 @@ impl Entries {
                     }
                     _ => format!("{name} not saved · AniList has {now}/{total} now, try again"),
                 };
-                (entry, notice(text, true, None))
+                (entry, text, true)
             }
         };
         lists::changed();
         // unless what's known is newer: a write that answered after this one, or a read asked
         // for after it answered
-        if !self.known.get(&m.id).is_some_and(|k| k.when > done.when) {
+        if !self.known.get(&id).is_some_and(|k| k.when > done.when) {
             let when = done.when;
-            self.known.insert(m.id, Known { entry, when });
+            self.known.insert(id, Known { entry, when });
         }
-        Some(notice)
+        Some(Notice {
+            text,
+            error,
+            closes: (!error).then_some(id),
+        })
     }
 
     /// Keeps `m`'s Entry as this session knows it for the Downloads list, as a download of it
@@ -292,14 +291,6 @@ impl Entries {
         self.login += 1;
         self.known.clear();
         self.anilist = anilist;
-    }
-}
-
-fn notice(text: String, error: bool, closes: Option<u64>) -> Notice {
-    Notice {
-        text,
-        error,
-        closes,
     }
 }
 

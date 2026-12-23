@@ -60,11 +60,7 @@ pub fn page(s: &Shown) -> Page {
     let m = part.unwrap_or(show);
     // not in its cover's color: most are too pale to read on a light theme
     let mut lines = vec![Line::from(m.name().to_string()).bold()];
-    let alt = [&m.title.romaji, &m.title.english]
-        .into_iter()
-        .flatten()
-        .find(|t| t.as_str() != m.name());
-    if let Some(alt) = alt {
+    if let Some(alt) = m.own_titles().find(|t| *t != m.name()) {
         lines.push(Line::styled(alt.clone(), SOFT.italic()));
     }
     lines.push("".into());
@@ -449,12 +445,10 @@ fn same_title(source: &str, show: &Media) -> bool {
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let titles = [&show.title.english, &show.title.romaji]
-        .into_iter()
-        .flatten();
     // the provider marks a series that also has movies: "Jujutsu Kaisen (TV)"
     let source = source.strip_suffix(" (TV)").unwrap_or(source);
-    (titles.map(String::as_str).chain([show.name()])).any(|t| key(t) == key(source))
+    let titles = show.own_titles().map(String::as_str);
+    titles.chain([show.name()]).any(|t| key(t) == key(source))
 }
 
 /// "1999-12-15" as "15 Dec 1999", anything else as it is.

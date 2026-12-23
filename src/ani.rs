@@ -699,6 +699,9 @@ pub(crate) fn wait_within(child: Child, limit: Duration) -> Option<Output> {
 /// but something stalled would leave the pop-up up for good.
 pub(crate) const ANI_CLI_LIMIT: Duration = Duration::from_secs(60);
 
+/// What it says when that's up.
+pub(crate) const NO_ANSWER: &str = "ani-cli didn't answer for a minute";
+
 pub fn ani_cli() -> Command {
     let path = format!(
         "{}:{}",

@@ -61,31 +61,21 @@ impl PartKnowledge {
         }
         self.tickets += 1;
         let ticket = self.tickets;
-        let parts = None;
-        self.shows.insert(
-            m.id,
-            Lookup {
-                counts,
-                ticket,
-                parts,
-            },
-        );
-        Some(Ask {
-            last: counts.0,
+        let lookup = Lookup {
+            counts,
             ticket,
-        })
+            parts: None,
+        };
+        self.shows.insert(m.id, lookup);
+        let last = counts.0;
+        Some(Ask { last, ticket })
     }
 
     /// `m`'s parts at `src`, while they're known for its counts; none otherwise.
     pub fn of(&self, m: &Media, src: Option<&Source>) -> &[(u32, Media)] {
-        match self.shows.get(&m.id) {
-            Some(Lookup {
-                counts: c,
-                parts: Some(parts),
-                ..
-            }) if Some(*c) == counts(m, src) => parts,
-            _ => &[],
-        }
+        let lookup = self.shows.get(&m.id);
+        let lookup = lookup.filter(|l| Some(l.counts) == counts(m, src));
+        lookup.and_then(|l| l.parts.as_deref()).unwrap_or(&[])
     }
 
     /// Whether `of` is all of `m`'s parts: there are none to look for, or AniList answered.
