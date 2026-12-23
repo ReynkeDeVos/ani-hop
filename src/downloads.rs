@@ -8,6 +8,7 @@
 
 use crate::ani;
 use crate::anilist::Media;
+use crate::prefs::{Prefs, dub};
 use crate::progress::{Parts, Progress};
 use crate::source::{Lookup, Source};
 use serde::{Deserialize, Serialize};
@@ -74,9 +75,7 @@ impl Job {
     fn number(&mut self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.id = NEXT.fetch_add(1, Ordering::Relaxed);
-        (self.dub).get_or_insert_with(|| {
-            crate::prefs::dub(crate::prefs::audio_from_disk(Some(self.media.id)))
-        });
+        (self.dub).get_or_insert_with(|| dub(Prefs::disk().audio(Some(self.media.id))));
         if let Some(src) = &self.source {
             self.lookup = Lookup::Check(src.clone());
         }
@@ -106,6 +105,13 @@ pub struct Snapshot {
     /// counts as one
     pub pending: usize,
     pub paused: bool,
+}
+
+impl Snapshot {
+    /// Episodes on their way: none while it's paused.
+    pub fn going(&self) -> usize {
+        if self.paused { 0 } else { self.pending }
+    }
 }
 
 /// Where downloads come from: ani-cli, or a stand-in in tests.

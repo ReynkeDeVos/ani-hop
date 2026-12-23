@@ -149,6 +149,11 @@ impl Sources {
         self.known.get(&id)
     }
 
+    /// The episodes its source lists, none without one.
+    pub fn episodes(&self, id: u64) -> &[String] {
+        self.get(id).map_or(&[], |s| &s.episodes)
+    }
+
     /// How to get a usable source for the show.
     pub fn lookup(&self, id: u64) -> Lookup {
         match self.known.get(&id) {

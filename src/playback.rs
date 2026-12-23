@@ -200,7 +200,8 @@ pub enum AfterEpisode {
     LastEpisode {
         mark: Option<Mark>,
     },
-    AskWatched(Mark),
+    /// ask whether to mark this episode watched
+    AskWatched(String),
     /// what this episode counts toward isn't known yet
     HoldForParts(String),
     Nothing,
@@ -232,14 +233,15 @@ impl EpisodeEnd {
                 let mut after = episodes.iter().skip_while(|e| **e != self.ep);
                 match (mark, after.nth(1).cloned()) {
                     (Some(mark), _) if !(mark.only_this() && as_is(&mark)) => {
-                        AfterEpisode::AskWatched(mark)
+                        AfterEpisode::AskWatched(self.ep.clone())
                     }
                     (mark, Some(next)) => AfterEpisode::Autoplay { next, mark },
                     (mark, None) => AfterEpisode::LastEpisode { mark },
                 }
             }
-            Ok(_) if ours => (progress.unwatched(&self.ep))
-                .map_or(AfterEpisode::Nothing, AfterEpisode::AskWatched),
+            Ok(_) if ours && progress.unwatched(&self.ep).is_some() => {
+                AfterEpisode::AskWatched(self.ep.clone())
+            }
             Ok(_) => AfterEpisode::Nothing,
         };
         Decision {

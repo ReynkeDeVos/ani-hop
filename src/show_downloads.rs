@@ -173,7 +173,7 @@ impl<'a> ShowDownloads<'a> {
         let more = (self.on_disk.iter().map(|e| &e.ep)).chain(&self.queued);
         let more: Vec<String> = more.filter(|e| !eps.contains(e)).cloned().collect();
         eps.extend(more);
-        eps.sort_by(|a, b| ani::ep_num(a).total_cmp(&ani::ep_num(b)));
+        eps.sort_by(|a, b| ani::by_number(a, b));
         eps.dedup();
         eps
     }
@@ -205,10 +205,9 @@ impl<'a> ShowDownloads<'a> {
     pub fn summary(&self) -> String {
         let mut state = Vec::new();
         if !self.queued.is_empty() {
-            let how = if self.queue.paused {
-                "paused"
-            } else {
-                "queued"
+            let how = match self.queue.paused {
+                true => "paused",
+                false => "queued",
             };
             state.push(format!("{} {how}", self.queued.len()));
         }
@@ -220,8 +219,7 @@ impl<'a> ShowDownloads<'a> {
 
     /// Whether episode `ep` is the one downloading, not paused.
     pub fn downloading(&self, ep: &str) -> bool {
-        let now = self.queue.now.as_ref();
-        !self.queue.paused && now.is_some_and(|n| n.id == self.show.id && n.ep == ep)
+        !self.queue.paused && self.row().is_some_and(|(now, _)| now == ep)
     }
 
     /// The episode downloading, or held, when ffmpeg has it, which can't go on from what it
@@ -255,22 +253,21 @@ impl<'a> ShowDownloads<'a> {
             (None, false, true, true) => "download",
             (None, true, false, true) => "stop",
             (None, true, true, false) => "delete",
-            (None, true, true, true) if eps.len() == 1 => {
-                return Action::Nothing("Another ani-hop has it queued");
+            (None, true, true, true) => {
+                return Action::Nothing(match eps {
+                    [_] => "Another ani-hop has it queued",
+                    _ => "Another ani-hop has them queued",
+                });
             }
-            (None, true, true, true) => return Action::Nothing("Another ani-hop has them queued"),
             (None, ..) => return Action::Choose,
         };
         // a choice may be older than the states it was about
         match pick {
             "download" if !get.is_empty() => Action::Download(get),
             "stop" if !stop.is_empty() => Action::Stop(stop),
-            "delete" if !delete.is_empty() => Action::Delete(
-                delete
-                    .into_iter()
-                    .map(|local| (local.ep, local.path))
-                    .collect(),
-            ),
+            "delete" if !delete.is_empty() => {
+                Action::Delete(delete.into_iter().map(|e| (e.ep, e.path)).collect())
+            }
             "pause" if hold && !self.queue.paused => match &self.queue.now {
                 Some(n) => Action::Pause(n.ep.clone(), self.restarts()),
                 None => Action::Nothing(""),
@@ -364,15 +361,8 @@ impl<'a> ShowDownloads<'a> {
     /// Total bytes of unfinished partial files that stopping `eps` deletes, or None if none
     /// exist on disk (as of the last scan).
     pub fn deletes_bytes(&self, eps: &[String]) -> Option<u64> {
-        let mut found = false;
-        let mut total = 0u64;
-        for (ep, bytes) in &self.parts {
-            if eps.iter().any(|e| e == ep) {
-                found = true;
-                total = total.saturating_add(*bytes);
-            }
-        }
-        found.then_some(total)
+        let of_these = self.parts.iter().filter(|(ep, _)| eps.contains(ep));
+        of_these.map(|p| p.1).reduce(u64::saturating_add)
     }
 }
 
@@ -386,28 +376,24 @@ pub fn which(eps: &[String]) -> String {
 
 /// What stopping deletes, as "deletes 230 MB", or nothing when nothing's there.
 pub fn deletes_hint(bytes: Option<u64>) -> String {
-    match bytes {
-        None => String::new(),
-        Some(b) => format!("deletes {}", megabytes(b)),
-    }
+    bytes.map_or(String::new(), |b| format!("deletes {}", megabytes(b)))
 }
 
-/// A held download's row: how far it got, without the stale speed of its last line, when
-/// that's kept (yt-dlp; ffmpeg starts over).
+/// A held download's row: how far it got ("45% · 2m left", "93%"), without the stale speed of
+/// its last line, when that's kept (yt-dlp; ffmpeg starts over).
 pub fn paused(n: &Now) -> String {
-    let at = got_so_far(&n.text).filter(|_| n.resumes);
-    at.map_or("‖ paused".into(), |p| format!("‖ paused {p}"))
-}
-
-/// How far a download got, from its last progress line ("45% · 2m left", "93%").
-fn got_so_far(text: &str) -> Option<String> {
-    let pct: f64 = text
-        .split_whitespace()
-        .next()?
-        .strip_suffix('%')?
-        .parse()
-        .ok()?;
-    Some(format!("{}%", pct as u32))
+    let percent = || {
+        n.text
+            .split_whitespace()
+            .next()?
+            .strip_suffix('%')?
+            .parse()
+            .ok()
+    };
+    match percent().filter(|_| n.resumes) {
+        Some(p) => format!("‖ paused {}%", f64::floor(p)),
+        None => "‖ paused".into(),
+    }
 }
 
 /// Size of files on disk, as "910 MB".

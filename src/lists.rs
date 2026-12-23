@@ -106,6 +106,11 @@ impl List {
         }
     }
 
+    /// The show on the row with this `key`.
+    pub fn show(&self, key: &str) -> Option<&Media> {
+        self.shows.iter().find(|m| m.id.to_string() == key)
+    }
+
     /// The show whose related shows it lists.
     pub fn related_to(&self) -> Option<u64> {
         match self.feed {

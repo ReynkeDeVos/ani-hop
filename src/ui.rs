@@ -47,7 +47,7 @@ pub fn render(app: &mut App, f: &mut Frame) {
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let screen = app.stack.last().unwrap();
+    let screen = app.screen();
     let (left, right) = split(body, question(screen).filter(|_| widens(&screen.view)));
     header(app, f, head);
     menu(app, f, left);
@@ -86,26 +86,16 @@ fn starting(app: &App, f: &mut Frame) {
     let inner = block.inner(area).inner(Margin::new(2, 1));
     // a light band runs over the bar, like over the loading lists
     let band = (app.started.elapsed().as_millis() / 20) as usize % (inner.width as usize + 10);
-    let bar: Vec<Span> = (0..inner.width as usize)
-        .map(|x| {
-            Span::styled(
-                "━",
-                if (x + 5).abs_diff(band) < 5 {
-                    color
-                } else {
-                    LINE
-                },
-            )
-        })
-        .collect();
     let inner_w = inner.width as usize;
+    let lit = |x: usize| (x + 5).abs_diff(band) < 5;
+    let bar = (0..inner_w).map(|x| Span::styled("━", if lit(x) { color } else { LINE }));
     let lines = vec![
-        Line::styled(fit(p.title.clone(), inner_w), Style::new().bold()),
+        Line::from(fit(p.title.clone(), inner_w)).bold(),
         Line::from(vec![
             Span::styled(format!("{} ", spinner(app)), color),
             Span::styled(fit(format!("{step}…"), inner_w.saturating_sub(2)), SOFT),
         ]),
-        Line::from(bar),
+        bar.collect(),
     ];
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -142,9 +132,7 @@ fn boot(app: &App, buf: &mut Buffer) {
 /// The logo, under a blank row: it's the heaviest thing on the screen, so it gets more room
 /// than the panel's inset gives text.
 fn logo() -> impl Iterator<Item = Line<'static>> {
-    let logo = LOGO
-        .iter()
-        .map(|l| Line::styled(*l, Style::new().fg(ACCENT).bold()));
+    let logo = LOGO.iter().map(|l| Line::from(*l).fg(ACCENT).bold());
     std::iter::once(Line::default()).chain(logo)
 }
 
@@ -189,13 +177,13 @@ fn header(app: &App, f: &mut Frame, area: Rect) {
         let fold = if i + 1 < crumbs.len() { 4 } else { 0 };
         let t = match i {
             0 => fit_middle(t, room.saturating_sub(3 + fold)),
-            _ if Span::raw(*t).width() + 3 + fold > room => {
+            _ if width(t) + 3 + fold > room => {
                 shown.push("…".into());
                 break;
             }
             _ => t.to_string(),
         };
-        room = room.saturating_sub(Span::raw(t.as_str()).width() + 3);
+        room = room.saturating_sub(width(&t) + 3);
         shown.push(t);
     }
     // half blocks start its fill on the border's line, which runs through the middle of a
@@ -263,10 +251,14 @@ fn panel_inner(area: Rect) -> Rect {
     panel().inner(area).inner(Margin::new(1, 0))
 }
 
+fn question_text(q: &str) -> Paragraph<'_> {
+    Paragraph::new(Line::from(q).bold()).wrap(Wrap { trim: true })
+}
+
 /// Rows question `q` gets in `inner`: what it wraps to, but leaving the rule under it and
 /// its `answers` on screen; and whether that's all of it.
 fn question_rows(q: &str, answers: usize, inner: Rect) -> (u16, bool) {
-    let q = Paragraph::new(Line::styled(q, Style::new().bold())).wrap(Wrap { trim: true });
+    let q = question_text(q);
     let need = q.line_count(inner.width) as u16;
     let room = inner.height.saturating_sub(1 + answers as u16).max(1);
     (need.clamp(1, room), need <= room)
@@ -298,17 +290,15 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
     let spin = spinner(app);
     let shimmer = (app.started.elapsed().as_millis() / 30) as usize;
     // what "Continue with" on a show's page plays
-    let next = match &app.stack.last().unwrap().view {
-        View::Show(m) => Some(app.progress(m).next().to_string()),
-        _ => None,
-    };
-    let unaired =
-        matches!(&app.stack.last().unwrap().view, View::Episodes(m, _) if app.upcoming(m));
+    let mut next = None;
+    let mut unaired = false;
     // the episode downloading right now on its row, or how far it got when paused
-    let dl_row = match &app.stack.last().unwrap().view {
-        View::Episodes(m, _) => app.show_downloads(m).row(),
-        _ => None,
-    };
+    let mut dl_row = None;
+    match &app.screen().view {
+        View::Show(m) => next = Some(app.progress(m).next().to_string()),
+        View::Episodes(m, _) => (unaired, dl_row) = (app.upcoming(m), app.show_downloads(m).row()),
+        _ => {}
+    }
     let screen = app.stack.last_mut().unwrap();
     let block = panel();
     let inner = panel_inner(area);
@@ -327,10 +317,7 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
     // what's typed starts where the rows' labels do, with a column free for the cursor
     let room = (prompt_area.width as usize).saturating_sub(4);
     let (before, after) = screen.menu.prompt(room);
-    let mut prompt = Line::from(vec![
-        Span::styled("❯  ", Style::new().fg(ACCENT).bold()),
-        Span::raw(before),
-    ]);
+    let mut prompt = Line::from(vec!["❯  ".fg(ACCENT).bold(), Span::raw(before)]);
     let cursor_x =
         (prompt_area.x + prompt.width() as u16).min(prompt_area.right().saturating_sub(1));
     prompt.push_span(Span::raw(after));
@@ -344,14 +331,11 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
         _ if screen.menu.items.is_empty() => "",
         _ => "type to filter",
     };
-    if screen.menu.query.is_empty() && Span::raw(hint).width() <= room {
+    if screen.menu.query.is_empty() && width(hint) <= room {
         prompt.push_span(Span::styled(hint, SOFT));
     }
     match question {
-        Some(q) => f.render_widget(
-            Paragraph::new(Line::styled(q, Style::new().bold())).wrap(Wrap { trim: true }),
-            prompt_area,
-        ),
+        Some(q) => f.render_widget(question_text(q), prompt_area),
         None => {
             f.render_widget(prompt, prompt_area);
             // none until there's text to be in
@@ -394,20 +378,15 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
             m.matches.iter().filter(|(i, _)| picks(i)).count()
         ),
     };
-    let mut info = vec![Span::styled(
-        if m.items.is_empty() && screen.loading() {
-            String::new()
-        } else {
-            count
-        },
-        SOFT,
-    )];
+    let first_load = screen.loading() && m.items.is_empty();
+    let count = if first_load { String::new() } else { count };
+    // where the count comes, while there's none yet
+    let gap = if count.is_empty() { "" } else { " " };
+    let mut info = vec![Span::styled(count, SOFT)];
     if screen.loading() {
-        // where the count comes, while there's none yet
-        let gap = if info[0].content.is_empty() { "" } else { " " };
         info.push(Span::styled(format!("{gap}{spin}"), ACCENT));
     }
-    if screen.loading() && m.items.is_empty() {
+    if first_load {
         f.render_widget(skeleton(list_area, shimmer), list_area);
     }
     if !m.marked.is_empty() {
@@ -464,7 +443,7 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
     let fetching = matches!(&screen.view, View::Shows(list) if list.fetching());
     let busy = busy.or_else(|| fetching.then(|| ("more".to_string(), format!("{spin} loading…"))));
     let busy = busy.or(dl_row);
-    let width = list_area.width.saturating_sub(1).max(2) as usize; // minus the pointer column
+    let columns = list_area.width.saturating_sub(1).max(2) as usize; // minus the pointer column
     let titles = matches!(
         screen.view,
         View::Shows(..) | View::Sources(..) | View::Main
@@ -491,16 +470,14 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
             let rating_text = rating.map(crate::anilist::rating_text);
             // a title makes room for what's short and always worth seeing (a show's progress),
             // unless too little of the title would be left to tell which show it is
-            let short = match item.short.as_str() {
-                "" => 0,
-                s => Span::raw(s).width() + 1,
+            let short = match width(&item.short) {
+                0 => 0,
+                w => w + 1,
             };
-            let room = titles
-                .then_some((width - 2).saturating_sub(short))
-                .map(|r| match r {
-                    r if r >= 20 => r,
-                    _ => width - 2,
-                });
+            let room = titles.then(|| match (columns - 2).saturating_sub(short) {
+                r if r >= 20 => r,
+                _ => columns - 2,
+            });
             spans.extend(row_label(&item.label, hits, plain, room));
             // only under the cursor: elsewhere it would pass for one
             if let Some(play) = spans.get_mut(2).filter(|_| hero && selected == Some(k)) {
@@ -510,8 +487,10 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
             // a watched episode trims its title at the end to keep room for its rating, unless
             // too little would stay to read which episode it is
             let label_max = match &rating_text {
-                Some(rt) if (width - 2).saturating_sub(rt.len() + 1) >= 20 => width - rt.len() - 1,
-                _ => width,
+                Some(rt) if (columns - 2).saturating_sub(rt.len() + 1) >= 20 => {
+                    columns - rt.len() - 1
+                }
+                _ => columns,
             };
             // a title too long for the row ends in "…", like a cut hint
             if used > label_max {
@@ -523,25 +502,16 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
                 spans.push(Span::styled("…", plain));
                 used += 1;
             }
-            let room = width.saturating_sub(used + 1);
+            let room = columns.saturating_sub(used + 1);
+            let mut right = Vec::new();
             if let (Some(r), Some(rt)) = (rating, rating_text) {
-                let rw = rt.len();
-                if rw <= room {
-                    let hint_w = Span::raw(item.hint.as_str()).width();
-                    if !item.hint.is_empty() && hint_w + 3 + rw <= room {
-                        let gap = width.saturating_sub(used + hint_w + 3 + rw);
-                        spans.push(" ".repeat(gap).into());
-                        spans.push(Span::styled(item.hint.clone(), SOFT));
-                        spans.push(Span::styled(" · ", LINE));
-                        spans.push(Span::styled(rt, rating_style(r)));
-                    } else {
-                        let gap = width.saturating_sub(used + rw);
-                        spans.push(" ".repeat(gap).into());
-                        spans.push(Span::styled(rt, rating_style(r)));
-                    }
+                if !item.hint.is_empty() && width(&item.hint) + 3 + rt.len() <= room {
+                    right.push(Span::styled(item.hint.clone(), SOFT));
+                    right.push(Span::styled(" · ", LINE));
                 }
+                right.push(Span::styled(rt, rating_style(r)));
             } else {
-                let (hint, style): (String, Style) = match busy_row {
+                let (mut hint, style): (_, Style) = match busy_row {
                     Some((_, text)) => (text.clone(), ACCENT.into()),
                     _ if hero => (item.hint.clone(), ACCENT.into()),
                     // what Settings is there to show
@@ -550,22 +520,20 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
                     }
                     _ => (item.hint.clone(), SOFT),
                 };
-                let mut hint = hint;
-                if Span::raw(hint.as_str()).width() > room && !item.short.is_empty() {
+                if width(&hint) > room && !item.short.is_empty() {
                     hint = item.short.clone();
                 }
-                while Span::raw(hint.as_str()).width() > room
-                    && let Some((head, _)) = hint.rsplit_once(" · ")
-                {
-                    hint = head.to_string();
-                }
+                let hint = drop_parts(hint, room);
                 // a hint cut to less than half says nothing ("not l…", "loses pr…"), so it goes
-                let w = Span::raw(hint.as_str()).width();
+                let w = width(&hint);
                 if !hint.is_empty() && (w <= room || room > 3 && room * 2 >= w) {
-                    let hint = Span::styled(fit(hint, room), style);
-                    spans.push(" ".repeat(width.saturating_sub(used + hint.width())).into());
-                    spans.push(hint);
+                    right.push(Span::styled(fit(hint, room), style));
                 }
+            }
+            let taken: usize = right.iter().map(|s| s.width()).sum();
+            if taken > 0 && taken <= room {
+                spans.push(" ".repeat(columns.saturating_sub(used + taken)).into());
+                spans.extend(right);
             }
             // its row only, not a rule under it, and what's gray reads in full there
             if selected == Some(k) {
@@ -581,7 +549,7 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
             if let Some((next, _)) = m.matches.get(k + 1)
                 && m.items[*next].group != item.group
             {
-                lines.push(rule(&m.items[*next].group, width));
+                lines.push(rule(&m.items[*next].group, columns));
             }
             ListItem::new(lines)
         })
@@ -592,17 +560,27 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_stateful_widget(list, list_area, &mut screen.menu.state);
 }
 
+/// `s` without its last " · " parts, as many as it takes to fit `room` columns.
+fn drop_parts(mut s: String, room: usize) -> String {
+    while width(&s) > room
+        && let Some(at) = s.rfind(" · ")
+    {
+        s.truncate(at);
+    }
+    s
+}
+
 /// A faint line where a list's next group starts, with its name if it has one.
-fn rule(name: &str, width: usize) -> Line<'static> {
+fn rule(name: &str, columns: usize) -> Line<'static> {
     // in line with the labels, past the check column
     let (lead, name) = match name {
         "" => ("  ", String::new()),
         _ => (
             "  ── ",
-            format!("{} ", fit(name.to_string(), width.saturating_sub(8))),
+            format!("{} ", fit(name.to_string(), columns.saturating_sub(8))),
         ),
     };
-    let rest = width.saturating_sub(lead.chars().count() + Span::raw(name.as_str()).width());
+    let rest = columns.saturating_sub(width(lead) + width(&name));
     Line::from(vec![
         Span::styled(lead, LINE),
         Span::styled(name, SOFT),
@@ -686,10 +664,8 @@ fn preview(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(panel(), area);
     let screen = app.stack.last().unwrap();
     let media = match &screen.view {
-        View::Shows(list) => screen
-            .menu
-            .current()
-            .and_then(|it| list.shows.iter().find(|m| m.id.to_string() == it.key))
+        View::Shows(list) => (screen.menu.current())
+            .and_then(|it| list.show(&it.key))
             .cloned(),
         View::Show(m)
         | View::Episodes(m, _)
@@ -712,12 +688,8 @@ fn preview(app: &mut App, f: &mut Frame, area: Rect) {
     let ahead: Vec<Media> = match &screen.view {
         View::Shows(list) => {
             let cur = screen.menu.state.selected().unwrap_or(0);
-            screen
-                .menu
-                .matches
-                .iter()
-                .skip(cur + 1)
-                .take(6)
+            let below = screen.menu.matches.iter().skip(cur + 1).take(6);
+            below
                 .filter_map(|(i, _)| list.shows.get(*i).cloned())
                 .collect()
         }
@@ -766,27 +738,18 @@ fn preview(app: &mut App, f: &mut Frame, area: Rect) {
             .collect(),
         // a show's files under its folder, already scanned in the background so drawing never
         // touches a sleeping disk
-        View::Confirm(Pending::Delete(targets)) => {
-            let name = |p: &std::path::Path| {
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            (targets.iter())
-                .flat_map(|target| {
-                    let (root, files): (&std::path::Path, &[std::path::PathBuf]) = match target {
-                        DeleteTarget::Episode(p) => (p, &[]),
-                        DeleteTarget::Show(dir, files) => (dir, files),
-                    };
-                    let head = Line::from(format!("✗ {}", name(root)));
-                    let files = files
-                        .iter()
-                        .map(move |f| Line::styled(format!("    {}", name(f)), SOFT));
-                    std::iter::once(head).chain(files)
-                })
-                .collect()
-        }
+        View::Confirm(Pending::Delete(targets)) => (targets.iter())
+            .flat_map(|target| {
+                let (root, files) = match target {
+                    DeleteTarget::Episode(p) => (p, &[][..]),
+                    DeleteTarget::Show(dir, files) => (dir, &files[..]),
+                };
+                let head = Line::from(format!("✗ {}", ani::name(root)));
+                let files = files.iter();
+                let files = files.map(|f| Line::styled(format!("    {}", ani::name(f)), SOFT));
+                std::iter::once(head).chain(files)
+            })
+            .collect(),
         View::Confirm(Pending::Resume(jobs, _)) => jobs
             .iter()
             .map(|j| {
@@ -847,7 +810,7 @@ fn setup(app: &App) -> Vec<Line<'static>> {
             v.push(Line::styled("xdg-open: xdg-utils from your distro", SOFT));
         }
     }
-    v.extend(["".into(), Line::styled("Tools", Style::new().bold())]);
+    v.extend(["".into(), Line::from("Tools").bold()]);
     for (bin, _, what) in ani::deps() {
         v.push(row(!app.missing.iter().any(|d| d.0 == bin), bin, what));
     }
@@ -856,7 +819,7 @@ fn setup(app: &App) -> Vec<Line<'static>> {
         "graphics",
         "posters in Ghostty or kitty",
     ));
-    v.extend(["".into(), Line::styled("AniList", Style::new().bold())]);
+    v.extend(["".into(), Line::from("AniList").bold()]);
     match &app.user {
         Some((_, name)) => v.push(Line::from(vec![
             mark(true),
@@ -870,63 +833,66 @@ fn setup(app: &App) -> Vec<Line<'static>> {
     v
 }
 
+/// That a newer ani-hop is out, if one is.
+fn update_notice(app: &App) -> Vec<Line<'static>> {
+    let notice = |(new, cmd): &(String, String)| {
+        Line::styled(format!("↑ ani-hop {new} is out: {cmd}"), ACCENT)
+    };
+    app.release.iter().map(notice).collect()
+}
+
+/// What Settings says under a setting that shows can have their own choice of.
+const PER_SHOW: &str = "Each show can override this under Playback…";
+
 /// Right-hand explanation for the focused row on Settings & AniList.
 fn settings_help(app: &App) -> Vec<Line<'static>> {
-    let mut v = Vec::new();
-    if let Some((new, cmd)) = &app.release {
-        v.push(Line::styled(
-            format!("↑ ani-hop {new} is out: {cmd}"),
-            ACCENT,
-        ));
+    let mut v = update_notice(app);
+    if !v.is_empty() {
         v.push("".into());
     }
-    let key = app
-        .stack
-        .last()
-        .and_then(|s| s.menu.current())
-        .map(|i| i.key.as_str());
-    let (title, body, note): (&str, &str, Option<&str>) = match key {
-        Some("skip") => (
+    let key = app.screen().menu.current().map_or("", |i| &i.key);
+    let (title, body, note) = match key {
+        "skip" => (
             "Skip openings and endings",
             "Jumps over openings and endings in mpv. A show's last episode keeps its ending.",
-            Some("Each show can override this under Playback…"),
+            PER_SHOW,
         ),
-        Some("autoplay") => (
+        "autoplay" => (
             "Autoplay next episode",
             "When an episode plays to the end, marks it watched on AniList without asking and starts the next one.",
-            Some("Each show can override this under Playback…"),
+            PER_SHOW,
         ),
-        Some("preload") => (
+        "preload" => (
             "Preload next episode",
             "Fetches the next episode's stream while a show's page is open, so playback starts right away.",
-            Some("Uses a little more data if you don't play it."),
+            "Uses a little more data if you don't play it.",
         ),
-        Some("ratings") => (
+        "ratings" => (
             "Unwatched episode ratings",
             "Shows AniDB episode ratings before you've watched them. Watched episodes always show their rating.",
-            Some("Off by default to avoid spoilers. Each show can override this under Playback…"),
+            "Off by default to avoid spoilers. Each show can override this under Playback…",
         ),
-        Some("audio") => (
+        "audio" => (
             "Default audio",
             "Language and subtitles for streams and downloads. Falls back to subtitles if a dub isn't out yet.",
-            Some("Each show can override this under Playback…"),
+            PER_SHOW,
         ),
-        Some("folder") => (
+        "folder" => (
             "Download folder",
             "Where new show folders are saved. Shows downloaded elsewhere stay where they are.",
-            Some("Leave it empty to go back to the default."),
+            "Leave it empty to go back to the default.",
         ),
-        Some("login" | "logout") => (
+        "login" | "logout" => (
             "AniList",
             "Syncs your lists and episode progress across devices, and powers the Continue row on the main menu.",
-            None,
+            "",
         ),
         _ => return banner(app, Rect::default()),
     };
-    v.push(Line::styled(title, Style::new().bold()));
+    v.push(Line::from(title).bold());
     v.push("".into());
     v.push(body.into());
-    if let Some(note) = note {
+    if !note.is_empty() {
         v.push("".into());
         v.push(Line::styled(note, SOFT));
     }
@@ -949,14 +915,8 @@ fn banner(app: &App, area: Rect) -> Vec<Line<'static>> {
             Span::styled(also, SOFT),
         ])
     };
-    let mut v = Vec::new();
-    if let Some((new, cmd)) = &app.release {
-        v.push(Line::styled(
-            format!("↑ ani-hop {new} is out: {cmd}"),
-            ACCENT,
-        ));
-    }
-    let top = app.stack.last().unwrap();
+    let mut v = update_notice(app);
+    let top = app.screen();
     if let View::Input(input) = &top.view {
         if !v.is_empty() {
             v.push("".into());
@@ -971,26 +931,18 @@ fn banner(app: &App, area: Rect) -> Vec<Line<'static>> {
         if !v.is_empty() {
             v.push("".into());
         }
+        // ^k deletes what's after the cursor
+        let also = match top.menu.text_after_cursor() {
+            true => "^j",
+            false => "^k ^j",
+        };
+        v.push(key("↑ ↓", "move", also));
+        // while there's text they edit it
+        v.extend(match top.menu.typed() {
+            true => [key("← →", "move in the text", ""), key("^l", "select", "")],
+            false => [key("→", "select", "^l"), key("←", "back", "^h")],
+        });
         v.extend([
-            // ^k deletes what's after the cursor
-            key(
-                "↑ ↓",
-                "move",
-                if top.menu.text_after_cursor() {
-                    "^j"
-                } else {
-                    "^k ^j"
-                },
-            ),
-            // while there's text they edit it
-            match top.menu.typed() {
-                true => key("← →", "move in the text", ""),
-                false => key("→", "select", "^l"),
-            },
-            match top.menu.typed() {
-                true => key("^l", "select", ""),
-                false => key("←", "back", "^h"),
-            },
             "".into(),
             key("type", "filter the list", ""),
             // 35 columns, of the 42 that 80 leave the preview
@@ -1013,46 +965,38 @@ fn footer(app: &App, f: &mut Frame, area: Rect) {
         width: area.width.saturating_sub(1),
         ..area
     };
-    let screen = app.stack.last().unwrap();
+    let screen = app.screen();
+    let columns = area.width as usize;
     let enter = app.enter_verb();
-    // esc empties a typed filter (or a prefilled input) before it goes back
-    let esc = if screen.menu.query.is_empty() {
-        "back"
-    } else {
-        "clear"
-    };
-    // none when enter does nothing (episodes another ani-hop has queued)
-    let mut keys: Vec<(&str, &str)> = enter.map(|v| ("enter", v)).into_iter().collect();
-    // the main menu has nothing to go back to
-    if app.stack.len() > 1 || !screen.menu.query.is_empty() {
-        keys.push(("esc", esc));
-    }
+    let filtered = !screen.menu.query.is_empty();
     // not while a filter hides every row: there's nothing to mark
-    if screen.menu.multi && !screen.menu.matches.is_empty() {
-        keys.splice(0..0, [("tab", "mark"), ("^t", "all")]);
-    }
-    if matches!(&screen.view, View::Shows(list) if list.more_page().is_some()) {
-        let at = keys
-            .iter()
-            .position(|k| k.0 == "enter")
-            .unwrap_or(keys.len());
-        keys.insert(at, ("^f", "more"));
-    }
-    // only where catt is: few have a Chromecast to cast to
-    if app.catt && matches!(&screen.view, View::Episodes(_, EpMode::Play)) && enter.is_some() {
-        keys.insert(1, ("^o", "cast"));
-    }
-    keys.push(("^c", "quit"));
-    let hints = Line::from(
-        keys.iter()
-            .flat_map(|(k, what)| {
-                [
-                    Span::styled(*k, ACCENT),
-                    Span::styled(format!(" {what}  "), SOFT),
-                ]
-            })
-            .collect::<Vec<_>>(),
-    );
+    let marks = screen.menu.multi && !screen.menu.matches.is_empty();
+    let more = matches!(&screen.view, View::Shows(list) if list.more_page().is_some());
+    let episodes = matches!(&screen.view, View::Episodes(_, EpMode::Play));
+    let keys = [
+        (marks, "tab", "mark"),
+        (marks, "^t", "all"),
+        (more && enter.is_some(), "^f", "more"),
+        // none when enter does nothing (episodes another ani-hop has queued)
+        (enter.is_some(), "enter", enter.unwrap_or("")),
+        // only where catt is: few have a Chromecast to cast to
+        (app.catt && episodes && enter.is_some(), "^o", "cast"),
+        // esc empties a typed filter (or a prefilled input) before it goes back, and the main
+        // menu has nothing to go back to
+        (filtered, "esc", "clear"),
+        (!filtered && app.stack.len() > 1, "esc", "back"),
+        (more && enter.is_none(), "^f", "more"),
+        (true, "^c", "quit"),
+    ];
+    let shown = keys.into_iter().filter(|k| k.0);
+    let hints: Line = shown
+        .flat_map(|(_, k, what)| {
+            [
+                Span::styled(k, ACCENT),
+                Span::styled(format!(" {what}  "), SOFT),
+            ]
+        })
+        .collect();
     // what went wrong stays until a key: it may have happened while the player had the screen
     let toast = (app.toast.as_ref()).filter(|t| t.1 || t.2.elapsed().as_secs() < 4);
     // read once: the worker can take the last one off between two reads
@@ -1062,7 +1006,7 @@ fn footer(app: &App, f: &mut Frame, area: Rect) {
         // shortcut: what's still underway is told apart by its "…"; give toasts a kind once a
         // finished one can end in "…"
         (Some((text, err, _)), _) => Line::styled(
-            fit(format!(" {text}"), (area.width as usize).saturating_sub(2)),
+            fit(format!(" {text}"), columns.saturating_sub(2)),
             match (*err, text.ends_with('…')) {
                 (true, _) => Color::Red,
                 (false, true) => ACCENT,
@@ -1088,30 +1032,20 @@ fn footer(app: &App, f: &mut Frame, area: Rect) {
                 more => format!("· {} · {more} more queued", d.label),
             });
             // cut before the key hints, with a column between
-            let room =
-                (area.width as usize).saturating_sub(hints.width() + Span::raw(&head).width() + 1);
-            let mut tail = tail;
-            while Span::raw(tail.as_str()).width() > room
-                && let Some((left, _)) = tail.rsplit_once(" · ")
-            {
-                tail = left.to_string();
-            }
-            let tail = if room >= 4 {
-                fit(tail, room)
-            } else {
-                String::new()
+            let room = columns.saturating_sub(hints.width() + width(&head) + 1);
+            let tail = match room >= 4 {
+                true => fit(drop_parts(tail, room), room),
+                false => String::new(),
             };
             Line::from(vec![Span::styled(head, ACCENT), Span::styled(tail, SOFT)])
         }
         // only with nothing else to say, and only on the main menu
-        _ if app.stack.len() == 1 => {
-            versions(app, (area.width as usize).saturating_sub(hints.width() + 1))
-        }
+        _ if app.stack.len() == 1 => versions(app, columns.saturating_sub(hints.width() + 1)),
         _ => Line::default(),
     };
     // a toast that doesn't fit beside the hints gets their place until it fades, up to the edge
     // they end at
-    let crowded = toast.is_some() && status.width() + hints.width() + 1 > area.width as usize;
+    let crowded = toast.is_some() && status.width() + hints.width() + 1 > columns;
     let hints_width = if crowded { 1 } else { hints.width() as u16 };
     // a column between them, so a cut status line doesn't run into the keys
     let [status_area, hints_area] =
@@ -1131,25 +1065,21 @@ fn row_label(text: &str, hits: &[u32], plain: Style, room: Option<usize>) -> Vec
     let cut = room.and_then(|room| middle_cut(text, room));
     let mut spans = Vec::new();
     let (mut at, mut i) = (0, 0u32);
-    for g in Span::raw(text)
-        .styled_graphemes(Style::new())
-        .map(|g| g.symbol)
-    {
-        let hit = hits.binary_search(&i).is_ok();
-        let style = if hit {
-            Style::new().fg(MATCH).bold()
-        } else {
-            plain
+    for g in graphemes(text) {
+        let style = match hits.binary_search(&i) {
+            Ok(_) => Style::new().fg(MATCH).bold(),
+            Err(_) => plain,
         };
+        let start = at;
+        (at, i) = (at + g.len(), i + 1);
         match cut {
-            Some((head, tail)) if at >= head && at < tail => {
-                if at == head {
+            Some((head, tail)) if start >= head && start < tail => {
+                if start == head {
                     spans.push(Span::styled("…", plain));
                 }
             }
-            _ => spans.push(Span::styled(g.to_string(), style)),
+            _ => spans.push(Span::styled(g, style)),
         }
-        (at, i) = (at + g.len(), i + 1);
     }
     spans
 }
@@ -1158,7 +1088,6 @@ fn row_label(text: &str, hits: &[u32], plain: Style, room: Option<usize>) -> Vec
 /// its last one), where a season or part says which it is: (end of the start, start of the
 /// end) as byte offsets. None when it fits, or when that end takes over half the room.
 fn middle_cut(label: &str, room: usize) -> Option<(usize, usize)> {
-    let width = |s: &str| Span::raw(s).width();
     if width(label) <= room {
         return None;
     }
@@ -1167,20 +1096,8 @@ fn middle_cut(label: &str, room: usize) -> Option<(usize, usize)> {
     let tail = *(ends.into_iter().flatten())
         .filter(|&&t| !label[t..].trim().is_empty())
         .find(|&&t| width(&label[t..]) <= room / 2)?;
-    let mut room = room - width(&label[tail..]) - 1;
-    // whole graphemes, as drawn: "❤️" is two characters and two columns
-    let mut head = 0;
-    for g in Span::raw(label)
-        .styled_graphemes(Style::new())
-        .map(|g| g.symbol)
-    {
-        let w = width(g);
-        if w > room {
-            break;
-        }
-        (room, head) = (room - w, head + g.len());
-    }
-    Some((label[..head].trim_end().len(), tail))
+    let head = leading(label, room - width(&label[tail..]) - 1);
+    Some((head.trim_end().len(), tail))
 }
 
 /// `label` cut in the middle to fit `room` (`middle_cut`), else at its end.
@@ -1193,23 +1110,33 @@ fn fit_middle(label: &str, room: usize) -> String {
 
 /// `s` cut to `room` columns with "…", measured as drawn: CJK characters take two.
 pub fn fit(s: String, room: usize) -> String {
-    let width = |s: &str| Span::raw(s).width();
     if width(&s) <= room {
         return s;
     }
-    // whole graphemes, as drawn, and a column for the "…"
-    let (mut cut, mut used) = (String::new(), 0);
-    for g in Span::raw(s.as_str())
-        .styled_graphemes(Style::new())
-        .map(|g| g.symbol)
-    {
-        used += width(g);
-        if used >= room {
-            break;
-        }
-        cut.push_str(g);
-    }
-    cut + "…"
+    // and a column for the "…"
+    leading(&s, room.saturating_sub(1)) + "…"
+}
+
+/// How many columns `s` takes as drawn.
+pub fn width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// The characters of `s` as drawn: "❤️" is two of Rust's and two columns.
+pub fn graphemes(s: &str) -> Vec<String> {
+    let span = Span::raw(s);
+    let graphemes = span.styled_graphemes(Style::new());
+    graphemes.map(|g| g.symbol.to_string()).collect()
+}
+
+/// The start of `s` that fits in `room` columns, in whole graphemes.
+fn leading(s: &str, mut room: usize) -> String {
+    let fits = |g: &String| {
+        let left = room.checked_sub(width(g));
+        room = left.unwrap_or(0);
+        left.is_some()
+    };
+    graphemes(s).into_iter().take_while(fits).collect()
 }
 
 /// A show's cover color (`#rrggbb`), unless it's too dark to see.

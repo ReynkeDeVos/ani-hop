@@ -11,7 +11,7 @@ use crate::kitty::{self, Posters};
 use crate::list_label;
 use crate::progress::Progress;
 use crate::source::Source;
-use crate::ui::{ACCENT, LINE, MATCH, SOFT, cover_color, rating_style, swept};
+use crate::ui::{ACCENT, LINE, MATCH, SOFT, cover_color, graphemes, rating_style, swept, width};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -59,7 +59,7 @@ pub fn page(s: &Shown) -> Page {
         .filter(|p| p.id != show.id);
     let m = part.unwrap_or(show);
     // not in its cover's color: most are too pale to read on a light theme
-    let mut lines = vec![Line::styled(m.name().to_string(), Style::new().bold())];
+    let mut lines = vec![Line::from(m.name().to_string()).bold()];
     let alt = [&m.title.romaji, &m.title.english]
         .into_iter()
         .flatten()
@@ -84,8 +84,7 @@ pub fn page(s: &Shown) -> Page {
     }
     let status = |p: &Media| {
         let e = s.entries.entry(p)?;
-        let total = p.episodes.map_or("?".into(), |t| t.to_string());
-        let line = format!("● {} · {}/{total}", list_label(&e.status), e.progress);
+        let line = format!("● {} · {}/{}", list_label(&e.status), e.progress, p.total());
         Some(Line::styled(line, Color::Green))
     };
     lines.extend(status(m));
@@ -152,7 +151,7 @@ pub fn page(s: &Shown) -> Page {
             "" => format!("Episode {ep}"),
             title => format!("Episode {ep} · {title}"),
         };
-        lines.push(Line::styled(heading, Style::new().bold()));
+        lines.push(Line::from(heading).bold());
         let mut meta = Vec::new();
         if let Some(d) = i.aired.as_deref().filter(|d| !d.is_empty()) {
             meta.push(Span::styled(format!("aired {}", day(d)), SOFT));
@@ -181,11 +180,6 @@ pub fn page(s: &Shown) -> Page {
         head: lines,
         about,
     }
-}
-
-/// The cover's dominant color, for the title and while the poster loads.
-fn accent(m: &Media) -> Color {
-    cover_color(m.cover_image.color.as_deref())
 }
 
 pub struct Preview {
@@ -311,7 +305,8 @@ impl Preview {
             Constraint::Fill(1),
         ])
         .areas(Rect::new(area.x, area.y, area.width, rows));
-        let accent = accent(m);
+        // the cover's dominant color, for the title and while the poster loads
+        let accent = cover_color(m.cover_image.color.as_deref());
         if self.glint.0 != m.id {
             self.glint = (m.id, Instant::now());
         }
@@ -321,10 +316,7 @@ impl Preview {
         // the episode's summary right under its title, then the description, with one left edge
         // for all of it: beside the poster if it fits down to the pane's last row, else under it
         let desc = m.description.as_deref().map(strip_html).unwrap_or_default();
-        let text = [
-            (page.about.as_str(), Style::new()),
-            (desc.as_str(), Style::new()),
-        ];
+        let text = [page.about.as_str(), desc.as_str()].map(|t| (t, Style::new()));
         let text: Vec<_> = text.into_iter().filter(|t| !t.0.is_empty()).collect();
         let beside = head_h + u16::from(page.about.is_empty());
         let in_column = flow(&text, info.width);
@@ -350,7 +342,6 @@ impl Preview {
         let page_h = end.max(rows);
         let page_area = Rect::new(area.x, area.y, area.width, page_h.max(area.height));
         let mut buf = Buffer::empty(page_area);
-        // the cover's dominant color stands in while it loads
         if !self.posters.draw(m.id, poster, &mut buf) {
             Block::new().bg(accent).render(poster, &mut buf);
         }
@@ -427,11 +418,8 @@ fn facts(m: &Media) -> Vec<Line<'static>> {
         m.season.as_deref().map(pretty),
         m.season_year.map(|y| y.to_string()),
     ];
-    let when = when
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\u{a0}");
+    let when: Vec<_> = when.into_iter().flatten().collect();
+    let when = when.join("\u{a0}");
     let studio = m.studios.main().collect::<Vec<_>>().join(", ");
     let made = [when, studio].into_iter().filter(|s| !s.is_empty());
     let made = made.collect::<Vec<_>>().join("\u{a0}· ");
@@ -474,9 +462,9 @@ fn day(iso: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let mut p = iso.splitn(3, '-').map(|n| n.parse::<usize>().ok());
-    match (p.next().flatten(), p.next().flatten(), p.next().flatten()) {
-        (Some(y), Some(m @ 1..=12), Some(d)) => format!("{d} {} {y}", MONTHS[m - 1]),
+    let parts: Option<Vec<usize>> = iso.splitn(3, '-').map(|n| n.parse().ok()).collect();
+    match parts.as_deref() {
+        Some([y, m @ 1..=12, d]) => format!("{d} {} {y}", MONTHS[m - 1]),
         _ => iso.to_string(),
     }
 }
@@ -485,7 +473,6 @@ fn day(iso: &str) -> String {
 /// the parts of `text`. A word wider than its line is broken between characters (graphemes),
 /// so text without spaces (Japanese, a URL) is never cut.
 fn flow(text: &[(&str, Style)], columns: u16) -> Vec<Line<'static>> {
-    let width = |s: &str| Span::raw(s).width();
     let room = usize::from(columns.max(1));
     let mut out = Vec::new();
     for (i, &(s, style)) in text.iter().enumerate() {
@@ -504,12 +491,11 @@ fn flow(text: &[(&str, Style)], columns: u16) -> Vec<Line<'static>> {
                     }
                     out.push(Line::styled(std::mem::take(&mut line), style));
                 }
-                let word = Span::raw(word);
-                for g in word.styled_graphemes(style).map(|g| g.symbol) {
-                    if !line.is_empty() && width(&line) + width(g) > room {
+                for g in graphemes(word) {
+                    if !line.is_empty() && width(&line) + width(&g) > room {
                         out.push(Line::styled(std::mem::take(&mut line), style));
                     }
-                    line.push_str(g);
+                    line.push_str(&g);
                 }
             }
             out.push(Line::styled(line, style));
@@ -545,35 +531,37 @@ fn strip_html(s: &str) -> String {
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
         .replace("<br />", "\n");
-    let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
+    let mut out = s;
+    out.retain(|c| {
+        let kept = !in_tag && !matches!(c, '<' | '>');
+        in_tag = c == '<' || in_tag && c != '>';
+        kept
+    });
     while out.contains("\n\n\n") {
         out = out.replace("\n\n\n", "\n\n");
     }
-    out.replace("&quot;", "\"")
-        .replace("&#039;", "'")
-        .replace("&#39;", "'")
-        .replace("&rsquo;", "’")
-        .replace("&lsquo;", "‘")
-        .replace("&ldquo;", "“")
-        .replace("&rdquo;", "”")
-        .replace("&mdash;", "—")
-        .replace("&ndash;", "–")
-        .replace("&hellip;", "…")
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .trim()
-        .to_string()
+    let entities = [
+        ("&quot;", "\""),
+        ("&#039;", "'"),
+        ("&#39;", "'"),
+        ("&rsquo;", "’"),
+        ("&lsquo;", "‘"),
+        ("&ldquo;", "“"),
+        ("&rdquo;", "”"),
+        ("&mdash;", "—"),
+        ("&ndash;", "–"),
+        ("&hellip;", "…"),
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        // last, so "&amp;lt;" stays "&lt;"
+        ("&amp;", "&"),
+    ];
+    let out = entities
+        .iter()
+        .fold(out, |s, (from, to)| s.replace(from, to));
+    out.trim().to_string()
 }
 
 #[cfg(test)]
