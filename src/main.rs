@@ -1871,8 +1871,7 @@ impl App {
                     return self.top().menu.select_key("no");
                 }
                 self.toast(format!("Saving {}…", m.name()), false);
-                let work = self.entries.begin(Change::Status(m, key));
-                self.spawn(move || Msg::Entry(vec![work.run()]));
+                self.save(Change::Status(m, key));
             }
             View::Sources(m, q, hits) => {
                 let i: usize = key.parse().unwrap();
@@ -2024,8 +2023,7 @@ impl App {
                             return;
                         };
                         self.toast(format!("Removing {}…", m.name()), false);
-                        let work = self.entries.begin(Change::Remove(m, entry));
-                        self.spawn(move || Msg::Entry(vec![work.run()]));
+                        self.save(Change::Remove(m, entry));
                     }
                     Pending::Progress(marks, asked) => {
                         // saved only while AniList still has the progress the question showed
@@ -2040,6 +2038,12 @@ impl App {
             }
             View::Input(input) => self.submit(input.clone(), query),
         }
+    }
+
+    /// Has AniList make `change`, in the background.
+    fn save(&mut self, change: Change) {
+        let work = self.entries.begin(change);
+        self.spawn(move || Msg::Entry(vec![work.run()]));
     }
 
     /// Back on an episode list after marking the episode under its cursor: the next one is
@@ -2980,39 +2984,32 @@ impl App {
                     if let Some(m) = decision.record_played {
                         self.played(m);
                     }
+                    let (show, ep) = (end.show, end.ep);
                     match decision.after {
-                        AfterEpisode::Failed { ep, error } => {
+                        AfterEpisode::Failed(error) => {
                             self.toast(format!("Couldn't play episode {ep} · {error}"), true);
                         }
-                        AfterEpisode::Autoplay {
-                            show,
-                            ep,
-                            next,
-                            mark,
-                        } => {
+                        AfterEpisode::Autoplay { next, mark } => {
                             if let Some(mark) = mark {
-                                let work = self.entries.begin(Change::Progress(mark));
-                                self.spawn(move || Msg::Entry(vec![work.run()]));
+                                self.save(Change::Progress(mark));
                             }
                             self.next_after(Some((show.id, ep)));
                             self.play(show, next);
                         }
-                        AfterEpisode::LastEpisode { show, ep, mark } => {
+                        AfterEpisode::LastEpisode { mark } => {
                             if let Some(mark) = mark {
-                                let work = self.entries.begin(Change::Progress(mark));
-                                self.spawn(move || Msg::Entry(vec![work.run()]));
+                                self.save(Change::Progress(mark));
                             }
-                            self.next_after(Some((show.id, ep.clone())));
-                            self.toast(
-                                format!("Episode {ep} is the last one out for {}", show.name()),
-                                false,
-                            );
+                            let text =
+                                format!("Episode {ep} is the last one out for {}", show.name());
+                            self.next_after(Some((show.id, ep)));
+                            self.toast(text, false);
                         }
-                        AfterEpisode::AskWatched { show, ep, mark } => {
+                        AfterEpisode::AskWatched(mark) => {
                             let title = format!("Mark episode {ep} of {} as watched?", show.name());
                             self.ask_progress(&show, &ep, Some(mark), title);
                         }
-                        AfterEpisode::HoldForParts { show, ep } => {
+                        AfterEpisode::HoldForParts(ep) => {
                             self.want_parts(&show);
                             self.parts.hold(show, ep);
                         }

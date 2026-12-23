@@ -4,6 +4,7 @@
 //! costs nothing. The terminal shows an image wherever its Unicode placeholder cells are
 //! drawn.
 
+use crate::ani;
 use crate::anilist::{self, Media};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Rect, Size};
@@ -95,7 +96,7 @@ pub struct Load {
 
 impl Load {
     pub fn run(self) -> Loaded {
-        let path = crate::ani::cache_dir()
+        let path = ani::cache_dir()
             .join("covers")
             .join(format!("{}.jpg", self.id));
         let (size, cell) = self.key;
@@ -104,7 +105,7 @@ impl Load {
         let res = match cached.map(|b| prepare(&b, size, cell)) {
             Some(Ok(done)) => Ok(done),
             _ => anilist::fetch(&self.url).and_then(|bytes| {
-                let _ = crate::ani::write_bytes(&path, &bytes);
+                let _ = ani::write_bytes(&path, &bytes);
                 prepare(&bytes, size, cell)
             }),
         };
@@ -294,7 +295,7 @@ pub fn prepare(
     if *closed {
         return Err("shutting down".into());
     }
-    std::fs::write(&path, img.to_rgba8().as_raw()).map_err(|e| e.to_string())?;
+    fs::write(&path, img.to_rgba8().as_raw()).map_err(|e| e.to_string())?;
     drop(closed);
     Ok((path, w, h, cells))
 }
@@ -316,17 +317,13 @@ fn prefix() -> String {
 /// Removes pixel files the terminal never picked up (it deletes the ones it read), ours
 /// and those of ani-hop processes that died without cleaning up (closed terminal).
 pub fn cleanup() {
-    let Ok(dir) = std::fs::read_dir(shm_dir()) else {
-        return;
-    };
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let pid = name
-            .strip_prefix("ani-hop-tty-graphics-protocol-")
-            .and_then(|r| r.split('-').next());
-        let dead = pid.is_some_and(|p| !crate::ani::running(p));
+    for file in ani::files_in(&shm_dir()) {
+        let name = ani::name(&file);
+        let pid =
+            (name.strip_prefix("ani-hop-tty-graphics-protocol-")).and_then(|r| r.split('-').next());
+        let dead = pid.is_some_and(|p| !ani::running(p));
         if name.starts_with(&prefix()) || dead {
-            let _ = std::fs::remove_file(e.path());
+            let _ = fs::remove_file(file);
         }
     }
 }

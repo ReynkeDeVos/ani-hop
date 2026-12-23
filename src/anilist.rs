@@ -116,11 +116,14 @@ impl Airing {
     }
 }
 
+pub fn since_1970() -> Duration {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap_or_default()
+}
+
 /// Seconds since 1970.
 pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    since_1970().as_secs() as i64
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -185,6 +188,16 @@ impl Media {
 
     pub fn on_anilist(&self) -> bool {
         self.id < ANI_CLI_ONLY
+    }
+
+    /// Out completely.
+    pub fn finished(&self) -> bool {
+        self.status.as_deref() == Some("FINISHED")
+    }
+
+    /// How many episodes it has, "?" while that's unknown.
+    pub fn total(&self) -> String {
+        self.episodes.map_or("?".into(), |n| n.to_string())
     }
 
     pub fn trailer_url(&self) -> Option<String> {
@@ -399,9 +412,7 @@ impl Client {
                 .send_json(&body)
                 .map_err(|_| "Can't reach AniList".to_string())?;
             let num = |k: &str| res.headers().get(k)?.to_str().ok()?.parse::<u64>().ok();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let now = since_1970().as_secs();
             let status = res.status().as_u16();
             let (retry, left, reset) = (
                 num("retry-after"),

@@ -29,6 +29,9 @@ const FETCHING: &str = "fetching the stream";
 /// What a trailer waits on while mpv resolves it through yt-dlp.
 const TRAILER: &str = "fetching the trailer";
 
+/// Hears what an attempt waits on, and None once the player shows it.
+pub type Step<'a> = &'a dyn Fn(Option<&'static str>);
+
 /// What plays episodes, trailers and casts: `mpv::Mpv` in production, or a script in tests.
 pub trait Player: Send + Sync {
     /// Streams episode `ep` of `src`; `step` hears what it waits on, and None once the player
@@ -148,45 +151,15 @@ pub struct Run {
     task: Task,
 }
 
-enum Task {
-    Episode {
-        player: Arc<dyn Player>,
-        preload: Preload,
-        show: Media,
-        ep: String,
-        /// what the last scan of the download folder said, which it says on the pop-up
-        on_disk: bool,
-        lookup: Lookup,
-        audio: &'static str,
-        skip: bool,
-    },
-    Trailer {
-        player: Arc<dyn Player>,
-        show: Media,
-        url: String,
-    },
-}
+type Task = Box<dyn FnOnce(Step) -> Result<bool, String> + Send>;
 
 /// Fetching a stream ahead, to run in the background, once.
-pub struct Ahead {
-    player: Arc<dyn Player>,
-    preload: Preload,
-    key: Key,
-    show: Media,
-    src: Source,
-    ep: String,
-    audio: &'static str,
-    skip: bool,
-    focus: Focus,
-}
+pub struct Ahead(Box<dyn FnOnce() + Send>);
 
 impl Ahead {
     /// Blocks in ani-cli's turn, unless the show has left the screen by then.
     pub fn run(self) {
-        let res = source::in_turn(self.show.id, &self.focus, || {
-            (self.player).hold(&self.show, &self.src, &self.ep, self.audio, self.skip)
-        });
-        self.preload.done(&self.key, res);
+        (self.0)()
     }
 }
 
@@ -217,30 +190,19 @@ pub struct Decision {
 }
 
 pub enum AfterEpisode {
-    Failed {
-        ep: String,
-        error: String,
-    },
+    Failed(String),
+    /// save `mark` and play the `next` episode
     Autoplay {
-        show: Media,
-        ep: String,
         next: String,
         mark: Option<Mark>,
     },
+    /// save `mark`: there's no next episode
     LastEpisode {
-        show: Media,
-        ep: String,
         mark: Option<Mark>,
     },
-    AskWatched {
-        show: Media,
-        ep: String,
-        mark: Mark,
-    },
-    HoldForParts {
-        show: Media,
-        ep: String,
-    },
+    AskWatched(Mark),
+    /// what this episode counts toward isn't known yet
+    HoldForParts(String),
     Nothing,
 }
 
@@ -260,65 +222,24 @@ impl EpisodeEnd {
         let record_played = (ours && self.unsaid && self.res.is_ok()).then(|| self.show.clone());
         let autoplay = self.latest && same_login && autoplay_on;
         let after = match &self.res {
-            Err(error) => AfterEpisode::Failed {
-                ep: self.ep.clone(),
-                error: error.clone(),
-            },
+            Err(error) => AfterEpisode::Failed(error.clone()),
+            Ok(_) if ours && !counted => AfterEpisode::HoldForParts(self.ep.clone()),
             Ok(true) if autoplay => {
-                if ours && !counted {
-                    AfterEpisode::HoldForParts {
-                        show: self.show.clone(),
-                        ep: self.ep.clone(),
+                let mark = progress.unwatched(&self.ep).filter(|_| ours);
+                // a recap like 4.5 saves 4, and an extra after the last episode the last:
+                // maybe unwatched, so ask instead of saving quietly
+                let as_is = |k: &Mark| progress.entry(&self.ep).1 == k.to.to_string();
+                let mut after = episodes.iter().skip_while(|e| **e != self.ep);
+                match (mark, after.nth(1).cloned()) {
+                    (Some(mark), _) if !(mark.only_this() && as_is(&mark)) => {
+                        AfterEpisode::AskWatched(mark)
                     }
-                } else {
-                    let mark = progress.unwatched(&self.ep).filter(|_| ours);
-                    // a recap like 4.5 saves 4, and an extra after the last episode the last:
-                    // maybe unwatched, so ask instead of saving quietly
-                    let as_is = |k: &Mark| progress.entry(&self.ep).1 == k.to.to_string();
-                    let quiet = mark.as_ref().is_some_and(|k| k.only_this() && as_is(k));
-                    match mark {
-                        Some(mark) if !quiet => AfterEpisode::AskWatched {
-                            show: self.show.clone(),
-                            ep: self.ep.clone(),
-                            mark,
-                        },
-                        mark => match episodes
-                            .iter()
-                            .skip_while(|e| **e != self.ep)
-                            .nth(1)
-                            .cloned()
-                        {
-                            Some(next) => AfterEpisode::Autoplay {
-                                show: self.show.clone(),
-                                ep: self.ep.clone(),
-                                next,
-                                mark,
-                            },
-                            None => AfterEpisode::LastEpisode {
-                                show: self.show.clone(),
-                                ep: self.ep.clone(),
-                                mark,
-                            },
-                        },
-                    }
+                    (mark, Some(next)) => AfterEpisode::Autoplay { next, mark },
+                    (mark, None) => AfterEpisode::LastEpisode { mark },
                 }
             }
-            Ok(_) if ours => {
-                if !counted {
-                    AfterEpisode::HoldForParts {
-                        show: self.show.clone(),
-                        ep: self.ep.clone(),
-                    }
-                } else if let Some(mark) = progress.unwatched(&self.ep) {
-                    AfterEpisode::AskWatched {
-                        show: self.show.clone(),
-                        ep: self.ep.clone(),
-                        mark,
-                    }
-                } else {
-                    AfterEpisode::Nothing
-                }
-            }
+            Ok(_) if ours => (progress.unwatched(&self.ep))
+                .map_or(AfterEpisode::Nothing, AfterEpisode::AskWatched),
             Ok(_) => AfterEpisode::Nothing,
         };
         Decision {
@@ -352,18 +273,51 @@ impl Playback {
         prefs: ShowPrefs,
         focus: Focus,
     ) -> Option<Ahead> {
-        let key = Key::new(m.id, ep, prefs.audio, prefs.skip, src);
-        self.preload.begin(&key).then(|| Ahead {
-            player: self.player.clone(),
-            preload: self.preload.clone(),
-            key,
+        let ShowPrefs { audio, skip, .. } = prefs;
+        let key = Key::new(m.id, ep, audio, skip, src);
+        if !self.preload.begin(&key) {
+            return None;
+        }
+        let (player, preload) = (self.player.clone(), self.preload.clone());
+        let (m, src, ep) = (m.clone(), src.clone(), ep.to_string());
+        Some(Ahead(Box::new(move || {
+            let hold = || player.hold(&m, &src, &ep, audio, skip);
+            preload.done(&key, source::in_turn(m.id, &focus, hold));
+        })))
+    }
+
+    /// Shows a new attempt's pop-up.
+    fn pop_up(
+        &mut self,
+        m: &Media,
+        kind: AttemptKind,
+        title: String,
+        step: &'static str,
+        since: Instant,
+    ) {
+        self.attempts += 1;
+        self.now = Some(Playing {
+            id: m.id,
+            kind,
+            title,
+            step: Some(step),
+            since,
+            color: m.cover_image.color.clone(),
+            attempt: self.attempts,
+        });
+    }
+
+    /// The attempt whose pop-up is up, which runs `task`.
+    fn attempt(&mut self, m: &Media, kind: AttemptKind, stamp: Stamp, task: Task) -> Run {
+        let flight = InFlight {
             show: m.clone(),
-            src: src.clone(),
-            ep: ep.to_string(),
-            audio: prefs.audio,
-            skip: prefs.skip,
-            focus,
-        })
+            kind,
+            stamp,
+            shown: false,
+        };
+        let attempt = self.attempts;
+        self.in_flight.insert(attempt, flight);
+        Run { attempt, task }
     }
 
     /// The episode or trailer being started or watched.
@@ -405,46 +359,61 @@ impl Playback {
             (false, Lookup::Check(_)) => "checking the source",
             (false, Lookup::Ready(_)) => FETCHING,
         };
-        self.attempts += 1;
-        let attempt = self.attempts;
         let kind = AttemptKind::Episode(ep.to_string());
-        self.now = Some(Playing {
-            id: m.id,
-            kind: kind.clone(),
-            // the number first: a long title loses its end, not the episode
-            title: format!("Episode {ep} · {}", m.name()),
-            step: Some(step),
-            since: waited.unwrap_or_else(Instant::now),
-            color: m.cover_image.color.clone(),
-            attempt,
-        });
+        // the number first: a long title loses its end, not the episode
+        let title = format!("Episode {ep} · {}", m.name());
+        self.pop_up(
+            m,
+            kind.clone(),
+            title,
+            step,
+            waited.unwrap_or_else(Instant::now),
+        );
         // shortcut: a file the first scan hasn't got to yet waits for this lookup, and fails with
         // it offline, until a second enter; a scan takes milliseconds unless the disk sleeps
         if !on_disk && matches!(lookup, Lookup::Resolve) {
             return Start::Lookup;
         }
-        self.in_flight.insert(
-            attempt,
-            InFlight {
-                show: m.clone(),
-                kind,
-                stamp,
-                shown: false,
-            },
-        );
-        Start::Run(Run {
-            attempt,
-            task: Task::Episode {
-                player: self.player.clone(),
-                preload: self.preload.clone(),
-                show: m.clone(),
-                ep: ep.to_string(),
-                on_disk,
-                lookup,
-                audio: prefs.audio,
-                skip: prefs.skip,
-            },
-        })
+        let (player, preload) = (self.player.clone(), self.preload.clone());
+        let (show, ep) = (m.clone(), ep.to_string());
+        let ShowPrefs { audio, skip, .. } = prefs;
+        let task = move |step: Step| {
+            // only here, with the pop-up up, as the folder may be on a slow disk
+            if let Some(file) = player.on_disk(&show, &ep) {
+                step(Some(OPENING));
+                return player.file(&show, &ep, &file, audio, skip, &mut || step(None));
+            }
+            let src = match lookup {
+                Lookup::Ready(src) => {
+                    // the last scan found a file that's gone
+                    if on_disk {
+                        step(Some(FETCHING));
+                    }
+                    src
+                }
+                lookup => {
+                    let src = player.locate(&show, lookup)?;
+                    step(Some(FETCHING));
+                    src
+                }
+            };
+            if let Some(held) = preload.take(&Key::new(show.id, &ep, audio, skip, &src)) {
+                step(Some(OPENING));
+                match player.replay(&held, step) {
+                    Replayed::Ended(res) => return res,
+                    Replayed::TooOld => step(Some(FETCHING)),
+                }
+            }
+            match player.stream(&show, &src, &ep, audio, skip, step) {
+                // dubs come later or not at all, the subtitled one is the next best
+                Err(e) if prefs::dub(audio) && e.contains("dub") => {
+                    step(Some("no dub yet, fetching it with subtitles"));
+                    player.stream(&show, &src, &ep, "sub", skip, step)
+                }
+                res => res,
+            }
+        };
+        Start::Run(self.attempt(m, kind, stamp, Box::new(task)))
     }
 
     /// Enter on Watch trailer: opens `url` in mpv, unless something else is starting or playing.
@@ -455,34 +424,14 @@ impl Playback {
                 None => format!("Already playing {}", p.title),
             });
         }
-        self.attempts += 1;
-        let attempt = self.attempts;
-        self.now = Some(Playing {
-            id: m.id,
-            kind: AttemptKind::Trailer,
-            title: format!("Trailer · {}", m.name()),
-            step: Some(TRAILER),
-            since: Instant::now(),
-            color: m.cover_image.color.clone(),
-            attempt,
-        });
-        self.in_flight.insert(
-            attempt,
-            InFlight {
-                show: m.clone(),
-                kind: AttemptKind::Trailer,
-                stamp,
-                shown: false,
-            },
-        );
-        Ok(Run {
-            attempt,
-            task: Task::Trailer {
-                player: self.player.clone(),
-                show: m.clone(),
-                url,
-            },
-        })
+        let title = format!("Trailer · {}", m.name());
+        self.pop_up(m, AttemptKind::Trailer, title, TRAILER, Instant::now());
+        let (player, show) = (self.player.clone(), m.clone());
+        let task = move |step: Step| {
+            player.trailer(&show, &url, &mut || step(None))?;
+            Ok(false)
+        };
+        Ok(self.attempt(m, AttemptKind::Trailer, stamp, Box::new(task)))
     }
 
     /// What `attempt` waits on now; None once its player shows the episode or trailer.
@@ -533,58 +482,8 @@ impl Playback {
 impl Run {
     /// Blocks until the player closes; `step` hears what it waits on, and None once the
     /// player shows it. Ok(true): an episode played to the end.
-    pub fn run(self, step: &dyn Fn(Option<&'static str>)) -> Result<bool, String> {
-        match self.task {
-            Task::Trailer { player, show, url } => {
-                player.trailer(&show, &url, &mut || step(None))?;
-                Ok(false)
-            }
-            Task::Episode {
-                player,
-                preload,
-                show,
-                ep,
-                on_disk,
-                lookup,
-                audio,
-                skip,
-            } => {
-                // only here, with the pop-up up, as the folder may be on a slow disk
-                if let Some(file) = player.on_disk(&show, &ep) {
-                    step(Some(OPENING));
-                    return player.file(&show, &ep, &file, audio, skip, &mut || step(None));
-                }
-                let src = match lookup {
-                    // the last scan found a file that's gone
-                    Lookup::Ready(src) if on_disk => {
-                        step(Some(FETCHING));
-                        src
-                    }
-                    Lookup::Ready(src) => src,
-                    lookup => {
-                        let src = player.locate(&show, lookup)?;
-                        step(Some(FETCHING));
-                        src
-                    }
-                };
-                let key = Key::new(show.id, &ep, audio, skip, &src);
-                if let Some(held) = preload.take(&key) {
-                    step(Some(OPENING));
-                    match player.replay(&held, step) {
-                        Replayed::Ended(res) => return res,
-                        Replayed::TooOld => step(Some(FETCHING)),
-                    }
-                }
-                match player.stream(&show, &src, &ep, audio, skip, step) {
-                    // dubs come later or not at all, the subtitled one is the next best
-                    Err(e) if prefs::dub(audio) && e.contains("dub") => {
-                        step(Some("no dub yet, fetching it with subtitles"));
-                        player.stream(&show, &src, &ep, "sub", skip, step)
-                    }
-                    res => res,
-                }
-            }
-        }
+    pub fn run(self, step: Step) -> Result<bool, String> {
+        (self.task)(step)
     }
 }
 

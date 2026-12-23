@@ -293,25 +293,19 @@ pub fn in_turn<T>(
 /// Runs ani-cli until it wants to show a menu and returns that menu as (prompt, lines).
 /// `None` means ani-cli never asked (it went on to "play" with the debug player).
 fn probe(args: &[&str]) -> Result<Option<(String, Vec<String>)>, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
     let _turn = turn();
     // only now: it may have waited for others, while its show left the screen
     if AHEAD.with_borrow(|a| a.as_ref().is_some_and(|(focus, id)| !focus.wanted(*id))) {
         return Err(ABANDONED.into());
     }
-    let dir = ani::cache_dir().join("probe");
-    let out = dir.join(format!(
-        "menu-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+    let out = ani::scratch("menu");
     let mut cli: Command = ani::ani_cli();
     cli.args(args)
         .env("ANIHOP_MENU_OUT", &out)
         .env("ANI_CLI_PLAYER", "debug")
         // a single-episode show gets its stream fetched here, and nearly every one has a sub
         .env("ANI_CLI_MODE", "sub")
-        .env("ANI_CLI_HIST_DIR", &dir);
+        .env("ANI_CLI_HIST_DIR", ani::probe_dir());
     // whatever waits in line behind this mustn't wait for good
     let res =
         ani::output_within(&mut cli, PROBE_LIMIT).ok_or("ani-cli didn't answer for a minute")?;

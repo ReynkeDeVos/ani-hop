@@ -340,9 +340,7 @@ impl Work {
 /// This write's turn among every ani-hop's, until it's dropped: a progress check and its save
 /// mustn't have another ani-hop's save between them.
 fn turn() -> Result<fs::File, String> {
-    let dir = ani::config_dir();
-    let lock = fs::create_dir_all(&dir).and_then(|()| fs::File::create(dir.join("saves.lock")));
-    let lock = lock.and_then(|f| f.lock().map(|()| f));
+    let lock = ani::lock_beside(&ani::config_dir().join("saves"));
     lock.map_err(|e| format!("can't take the save lock: {e}"))
 }
 

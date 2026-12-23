@@ -5,7 +5,7 @@
 use crate::ani;
 use crate::anilist::{Media, PER_PAGE};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -65,17 +65,14 @@ pub fn changes() -> u64 {
 /// refreshes, and refreshes on their way aren't fresh.
 pub fn changed() {
     CHANGES.fetch_add(1, Ordering::Relaxed);
-    let Ok(dir) = fs::read_dir(ani::cache_dir().join("lists")) else {
-        return;
-    };
-    for e in dir.flatten() {
-        outdate(&e.path());
+    for file in ani::files_in(&ani::cache_dir().join("lists")) {
+        set_modified(&file, UNIX_EPOCH);
     }
 }
 
-fn outdate(path: &PathBuf) {
+fn set_modified(path: &Path, to: SystemTime) {
     if let Ok(f) = fs::File::options().write(true).open(path) {
-        let _ = f.set_modified(UNIX_EPOCH);
+        let _ = f.set_modified(to);
     }
 }
 
@@ -132,10 +129,7 @@ impl List {
     /// the refresh replaces.
     pub fn open(mut feed: Feed, cache: Option<PathBuf>, now: SystemTime) -> (List, Option<Ask>) {
         let cached: Option<Cached> = cache.as_ref().and_then(|p| ani::read_json(p));
-        let age = (cache.as_ref()).and_then(|p| {
-            now.duration_since(fs::metadata(p).ok()?.modified().ok()?)
-                .ok()
-        });
+        let age = cache.as_ref().and_then(|p| ani::age(p, now));
         let ttl = match feed {
             Feed::Pages(..) => 60 * 60,
             _ => 120,
@@ -173,7 +167,7 @@ impl List {
         if let Some(path) = &self.cache {
             let _ = ani::write_json(path, &(&self.shows, self.more_page()));
             if changes() != ask.0 {
-                outdate(path);
+                set_modified(path, UNIX_EPOCH);
             }
         }
         Ok(())
@@ -227,8 +221,7 @@ impl List {
             let fetched = fs::metadata(path).and_then(|m| m.modified());
             let _ = ani::write_json(path, &(&self.shows, self.more_page()));
             if let Ok(t) = fetched {
-                let file = fs::File::options().write(true).open(path);
-                let _ = file.and_then(|f| f.set_modified(t));
+                set_modified(path, t);
             }
         }
         Ok(self.shows.get(start).map(|m| m.id.to_string()))

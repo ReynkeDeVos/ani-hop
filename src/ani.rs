@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufReader, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -225,10 +225,56 @@ pub fn config_dir() -> PathBuf {
 
 /// A JSON file, or the default when it's missing or broken.
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    try_read_json(path).unwrap_or_default()
+}
+
+/// A JSON file, or the default when there's none. A broken one is an error, so it isn't taken
+/// for empty and overwritten.
+pub fn try_read_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        bytes => Ok(serde_json::from_slice(&bytes?)?),
+    }
+}
+
+/// Deletes a file, if it's there.
+pub fn remove(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What's in a folder: nothing when it can't be read.
+pub fn files_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path())
+}
+
+/// How old a file is at `now`, if it's there.
+pub fn age(path: &Path, now: SystemTime) -> Option<Duration> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    now.duration_since(modified).ok()
+}
+
+/// The lock file next to `path`, taken until it's dropped.
+pub fn lock_beside(path: &Path) -> std::io::Result<fs::File> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock = fs::File::create(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// The folder ani-cli works in.
+pub fn probe_dir() -> PathBuf {
+    cache_dir().join("probe")
+}
+
+/// A new file name in there; `clear_leftovers` knows whose it is by the pid.
+pub fn scratch(kind: &str) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    probe_dir().join(format!("{kind}-{}-{n}", std::process::id()))
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
@@ -248,8 +294,6 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     static N: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(path.parent().unwrap())?;
     // through a symlink (dotfiles), as a plain write would
@@ -261,12 +305,15 @@ fn write_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<(
     if let Some(m) = mode {
         open.mode(m);
     }
-    let res = open
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&tmp, &path));
+    let written = open.open(&tmp).and_then(|mut f| f.write_all(bytes));
+    put_in_place(written, &tmp, &path)
+}
+
+/// Renames `tmp`, once it's `written`, to `path`, or deletes it when either failed.
+fn put_in_place(written: std::io::Result<()>, tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let res = written.and_then(|()| fs::rename(tmp, path));
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
     }
     res
 }
@@ -394,19 +441,20 @@ pub fn install_command(pkgs: &[&str]) -> Option<String> {
     if let Some(sh) = install_sh(exe()) {
         return Some(sh);
     }
-    let brew: Vec<&str> = pkgs
-        .iter()
-        .filter_map(|p| match *p {
-            "ani-cli" => Some("pystardust/ani-cli/ani-cli"),
-            "xdg-utils" => None,
-            p => Some(p),
-        })
+    // xdg-utils isn't on Homebrew
+    let brew: Vec<&str> = (pkgs.iter().copied())
+        .filter(|p| *p != "xdg-utils")
         .collect();
-    let tap = match pkgs.contains(&"ani-cli") {
-        true => "brew tap pystardust/ani-cli https://github.com/pystardust/ani-cli.git && ",
-        false => "",
+    let packages = brew.join(" ");
+    let command = match aur {
+        true => format!(
+            "brew tap pystardust/ani-cli https://github.com/pystardust/ani-cli.git && \
+             brew install {}",
+            packages.replace("ani-cli", "pystardust/ani-cli/ani-cli")
+        ),
+        false => format!("brew install {packages}"),
     };
-    (have("brew") && !brew.is_empty()).then(|| format!("{tap}brew install {}", brew.join(" ")))
+    (have("brew") && !brew.is_empty()).then_some(command)
 }
 
 /// The installed ani-cli's version.
@@ -436,13 +484,12 @@ fn located(bin: &str) -> Option<PathBuf> {
 }
 
 fn from_brew(p: &Path) -> bool {
-    p.components().any(|c| c.as_os_str() == "Cellar")
+    p.iter().any(|dir| dir == "Cellar")
 }
 
 /// Installed by `mise use github:ReynkeDeVos/ani-hop`, wherever MISE_DATA_DIR puts it.
 fn from_mise(p: &Path) -> bool {
-    p.components()
-        .any(|c| c.as_os_str() == "github-reynke-de-vos-ani-hop")
+    p.iter().any(|dir| dir == "github-reynke-de-vos-ani-hop")
 }
 
 /// The system update that takes AUR packages along. Omarchy wants its own and refuses a
@@ -514,13 +561,12 @@ fn nix_update(exe: &Path) -> String {
 /// The name of the element that holds `pkg` in a `nix profile` manifest.
 fn profile_element(manifest: &str, pkg: &Path) -> Option<String> {
     let m: serde_json::Value = serde_json::from_str(manifest).ok()?;
-    m["elements"].as_object()?.iter().find_map(|(name, e)| {
-        let paths = e["storePaths"].as_array()?;
-        paths
-            .iter()
-            .any(|p| p.as_str() == pkg.to_str())
-            .then(|| name.clone())
-    })
+    let holds = |e: &serde_json::Value| {
+        let paths = e["storePaths"].as_array();
+        paths.is_some_and(|all| all.iter().any(|p| p.as_str() == pkg.to_str()))
+    };
+    let (name, _) = m["elements"].as_object()?.iter().find(|(_, e)| holds(e))?;
+    Some(name.clone())
 }
 
 /// Our lock in run/, held until we exit (or die): other ani-hops see we're alive by failing
@@ -535,7 +581,7 @@ pub fn setup() -> std::io::Result<()> {
     exe();
     let bin = cache_dir().join("bin");
     fs::create_dir_all(&bin)?;
-    fs::create_dir_all(cache_dir().join("probe"))?;
+    fs::create_dir_all(probe_dir())?;
     for (name, script) in [
         ("rofi", FAKE_ROFI),
         ("ffmpeg", FAKE_FFMPEG),
@@ -555,9 +601,9 @@ pub fn setup() -> std::io::Result<()> {
     let _ = lock.lock(); // where locks don't work, held() takes every ani-hop for alive
     fs::rename(&tmp, run.join(format!("{me}.lock")))?;
     let _ = ALIVE.set(lock);
-    clear_leftovers(&cache_dir().join("probe"));
+    clear_leftovers(&probe_dir());
     prune_covers(&cache_dir().join("covers"), SystemTime::now());
-    for p in fs::read_dir(&run)?.flatten().map(|e| e.path()) {
+    for p in files_in(&run) {
         let pid = p.file_stem().unwrap_or_default().to_string_lossy();
         if p.extension().is_some_and(|x| x == "lock") && !running(&pid) {
             let _ = fs::remove_file(&p);
@@ -569,11 +615,8 @@ pub fn setup() -> std::io::Result<()> {
 /// Removes what ani-hops that are gone left in the folder ani-cli works in: only the files
 /// with their pid in the name, as ani-cli keeps its history there.
 fn clear_leftovers(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for p in rd.flatten().map(|e| e.path()) {
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
+    for p in files_in(dir) {
+        let name = name(&p);
         let pid = (["menu-", "held-", "subs-", "cast-"].iter())
             .find_map(|kind| name.strip_prefix(kind))
             .and_then(|rest| rest.split('-').next());
@@ -587,19 +630,8 @@ const COVER_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
 /// Drops cached poster covers older than 60 days so the cache doesn't grow forever.
 fn prune_covers(dir: &Path, now: SystemTime) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for p in rd.flatten().map(|e| e.path()) {
-        if p.extension().is_none_or(|x| x != "jpg") {
-            continue;
-        }
-        let old = fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > COVER_MAX_AGE);
-        if old {
+    for p in files_in(dir).filter(|p| p.extension().is_some_and(|x| x == "jpg")) {
+        if age(&p, now).is_some_and(|age| age > COVER_MAX_AGE) {
             let _ = fs::remove_file(&p);
         }
     }
@@ -614,13 +646,9 @@ pub(crate) fn write_helper(path: &Path, script: &str) -> std::io::Result<()> {
         return Ok(());
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let res = fs::write(&tmp, script)
-        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
-        .and_then(|()| fs::rename(&tmp, path));
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+    let written = fs::write(&tmp, script)
+        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)));
+    put_in_place(written, &tmp, path)
 }
 
 /// Ends a process and everything under it, as it ends a stalled ani-cli or a download. The
@@ -628,30 +656,23 @@ pub(crate) fn write_helper(path: &Path, script: &str) -> std::io::Result<()> {
 /// after yt-dlp, it falls back to ffmpeg and keeps downloading.
 pub fn end(pid: u32) {
     // collected first: once their parent is gone they can't be found through it
-    fn under(pid: &str, all: &mut Vec<String>) {
-        let found = Command::new("pgrep")
-            .args(["-P", pid])
+    let mut all = vec![pid.to_string()];
+    let mut next = 0;
+    while let Some(parent) = all.get(next) {
+        let found = (Command::new("pgrep").args(["-P", parent]))
             .stderr(Stdio::null())
             .output();
-        let found = found.map_or(String::new(), |o| {
-            String::from_utf8_lossy(&o.stdout).into_owned()
-        });
-        for child in found.split_whitespace() {
-            all.push(child.to_string());
-            under(child, all);
-        }
+        let found = found.map_or(Vec::new(), |o| o.stdout);
+        let children = String::from_utf8_lossy(&found);
+        all.extend(children.split_whitespace().map(str::to_string));
+        next += 1;
     }
-    let pid = pid.to_string();
-    let mut all = Vec::new();
-    under(&pid, &mut all);
-    // without stderr: one that just ended would print "No such process" over the screen
-    let term = |pid: &str| {
-        let _ = (Command::new("kill").args(["-TERM", pid]))
+    for pid in all {
+        // without stderr: one that just ended would print "No such process" over the screen
+        let _ = (Command::new("kill").args(["-TERM", &pid]))
             .stderr(Stdio::null())
             .status();
-    };
-    term(&pid);
-    all.iter().for_each(|p| term(p));
+    }
 }
 
 /// What `cmd` wrote and how it ended, within `limit`: a helper that stalls is ended, and mustn't
@@ -808,7 +829,7 @@ pub(crate) fn subs_page(m: &Media, src: &Source, ep: &str, dub: bool) -> Option<
     let mal = m.id_mal?;
     let eps = src.episodes.len();
     let fits = match m.episodes {
-        Some(n) if m.status.as_deref() == Some("FINISHED") => eps == n as usize,
+        Some(n) if m.finished() => eps == n as usize,
         Some(n) => eps <= n as usize,
         None => true,
     };
@@ -890,15 +911,10 @@ pub fn edit_json<T: Default + Serialize + DeserializeOwned>(
     path: &Path,
     f: impl FnOnce(&mut T),
 ) -> std::io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
     // its own file, as the rename below swaps the file for a new one
-    let lock = fs::File::create(path.with_extension("lock"))?;
-    lock.lock()?;
+    let _lock = lock_beside(path)?;
     // a broken file stays as it is, rather than be overwritten with just this change
-    let mut all = match fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
-        r => serde_json::from_slice(&r?)?,
-    };
+    let mut all = try_read_json(path)?;
     f(&mut all);
     write_json(path, &all)
 }
@@ -907,7 +923,8 @@ fn edit_index(f: impl FnOnce(&mut Index)) -> std::io::Result<()> {
     edit_json(&index_path(), f)
 }
 
-fn name(p: &Path) -> String {
+/// A file's or folder's own name.
+pub fn name(p: &Path) -> String {
     p.file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -950,10 +967,9 @@ fn folder_in(root: &Path, all: Index, m: &Media) -> PathBuf {
         return dir;
     }
     // the one with its id can be another's too, whose name ends that way
-    let with_id = format!("{name} ({})", m.id);
-    let more = (2u32..).map(|n| root.join(format!("{with_id} {n}")));
-    std::iter::once(root.join(&with_id))
-        .chain(more)
+    let with_id = root.join(format!("{name} ({})", m.id));
+    let more = (2u32..).map(|n| root.join(format!("{name} ({}) {n}", m.id)));
+    (std::iter::once(with_id).chain(more))
         .find(|dir| !taken(dir))
         .unwrap_or(dir)
 }
@@ -990,9 +1006,7 @@ pub fn learnt() -> Learnt {
 pub fn learn(entries: impl IntoIterator<Item = (u64, Option<Entry>)>, at: u64, queued: bool) {
     let path = learnt_path();
     let edit = || -> std::io::Result<()> {
-        fs::create_dir_all(cache_dir())?;
-        let lock = fs::File::create(path.with_extension("lock"))?;
-        lock.lock()?;
+        let _lock = lock_beside(&path)?;
         let mut all: Learnt = read_json(&path);
         seen(&all);
         let downloaded: std::collections::HashSet<u64> =
@@ -1027,9 +1041,7 @@ static CLOCK: AtomicU64 = AtomicU64::new(0);
 /// a counter file every tick takes in turn if that ever shows up.
 pub fn tick() -> u64 {
     seen(&learnt());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let now = crate::anilist::since_1970().as_millis() as u64;
     let mut last = CLOCK.load(Ordering::SeqCst);
     loop {
         let next = now.max(last.saturating_add(1));
@@ -1042,10 +1054,8 @@ pub fn tick() -> u64 {
 
 /// Ticks from here on come after everything kept.
 fn seen(all: &Learnt) {
-    CLOCK.fetch_max(
-        all.values().map(|k| k.1).max().unwrap_or(0),
-        Ordering::SeqCst,
-    );
+    let newest = all.values().map(|k| k.1).max();
+    CLOCK.fetch_max(newest.unwrap_or(0), Ordering::SeqCst);
 }
 
 /// Downloaded shows and their folders, by name: also those downloaded before the download
@@ -1096,11 +1106,14 @@ pub struct ShowScan {
 }
 
 impl ShowScan {
+    /// Whether it found episode `ep` finished.
+    pub fn has(&self, ep: &str) -> bool {
+        self.eps.iter().any(|e| e.ep == ep)
+    }
+
     pub fn on_disk_pairs(&self) -> Vec<(String, PathBuf)> {
-        self.eps
-            .iter()
-            .map(|e| (e.ep.clone(), e.path.clone()))
-            .collect()
+        let pairs = self.eps.iter().map(|e| (e.ep.clone(), e.path.clone()));
+        pairs.collect()
     }
 }
 
@@ -1111,30 +1124,25 @@ pub fn scan_show(dir: &Path) -> ShowScan {
         dir: dir.to_path_buf(),
         ..Default::default()
     };
-    let Ok(rd) = fs::read_dir(dir) else {
-        return scan;
-    };
     let mut maybe_parts: Vec<(String, u64)> = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Some((ep, finished)) = episode_file(&path) else {
-            continue;
-        };
-        let bytes = entry.metadata().map_or(0, |m| m.len());
+    for (path, ep, finished) in episode_files(dir) {
+        let bytes = path.symlink_metadata().map_or(0, |m| m.len());
         scan.files.push(path.clone());
         match finished {
             true => scan.eps.push(LocalEp { ep, path, bytes }),
             false => maybe_parts.push((ep, bytes)),
         }
     }
-    scan.eps
-        .sort_by(|a, b| ep_num(&a.ep).total_cmp(&ep_num(&b.ep)));
+    scan.eps.sort_by(|a, b| by_number(&a.ep, &b.ep));
     scan.files.sort();
-    scan.parts = maybe_parts
-        .into_iter()
-        .filter(|(ep, _)| !scan.eps.iter().any(|e| e.ep == *ep))
-        .collect();
+    maybe_parts.retain(|(ep, _)| !scan.has(ep));
+    scan.parts = maybe_parts;
     scan
+}
+
+/// The files of downloads in a show folder, each with `episode_file`'s answer.
+fn episode_files(dir: &Path) -> impl Iterator<Item = (PathBuf, String, bool)> {
+    files_in(dir).filter_map(|p| episode_file(&p).map(|(ep, finished)| (p, ep, finished)))
 }
 
 /// The episode a download's file is of, and whether it's that episode's finished `.mp4`
@@ -1149,23 +1157,24 @@ fn episode_file(path: &Path) -> Option<(String, bool)> {
     Some((ep.to_string(), false))
 }
 
-/// Downloaded episodes as (episode, file), sorted by episode number.
+/// Downloaded episodes as (episode, file).
 pub fn local_episodes(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut eps: Vec<_> = (rd.flatten().map(|e| e.path()))
-        .filter_map(|p| match episode_file(&p)? {
-            (ep, true) => Some((ep, p)),
-            (_, false) => None,
-        })
-        .collect();
-    eps.sort_by(|a, b| ep_num(&a.0).total_cmp(&ep_num(&b.0)));
-    eps
+    let finished = episode_files(dir).filter(|f| f.2);
+    finished.map(|(path, ep, _)| (ep, path)).collect()
+}
+
+/// Episode `ep`'s file in a show folder, once it's downloaded.
+pub fn episode_in(dir: &Path, ep: &str) -> Option<PathBuf> {
+    let file = episode_files(dir).find(|(_, e, finished)| *finished && e == ep);
+    file.map(|(path, ..)| path)
 }
 
 pub fn ep_num(ep: &str) -> f64 {
     ep.parse().unwrap_or(f64::MAX)
+}
+
+pub fn by_number(a: &str, b: &str) -> std::cmp::Ordering {
+    ep_num(a).total_cmp(&ep_num(b))
 }
 
 pub(crate) fn is_dub(file: &Path) -> bool {
@@ -1179,15 +1188,8 @@ fn silent(file: &Path) -> bool {
     let mut url = std::ffi::OsString::from("file:"); // a "Title: …" path isn't a protocol
     url.push(file);
     Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "stream=index",
-        ])
-        .args(["-of", "csv=p=0"])
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "stream=index", "-of", "csv=p=0"])
         .arg(url)
         .stdin(Stdio::null())
         .output()
@@ -1202,7 +1204,9 @@ pub fn delete_episode(file: &Path) -> std::io::Result<()> {
 
 /// Deletes what ani-hop downloaded into a show folder (episodes, subtitles, unfinished
 /// parts) and the folder if that was all. A same-named folder may hold the user's own too.
-/// While a download holds it, of this ani-hop or another, nothing goes: `ResourceBusy`.
+/// While a download holds it, of this ani-hop or another, nothing goes: `ResourceBusy`. The
+/// question before shows the files (`ShowScan`), as a folder of the user's own by that name may
+/// hold episode files of theirs.
 pub fn delete_show(dir: &Path) -> std::io::Result<()> {
     fs::read_dir(dir)?;
     let mut res = Ok(());
@@ -1211,7 +1215,9 @@ pub fn delete_show(dir: &Path) -> std::io::Result<()> {
             res = Err(std::io::ErrorKind::ResourceBusy.into());
             return;
         };
-        res = show_files(dir).iter().try_for_each(fs::remove_file);
+        let mut files: Vec<PathBuf> = episode_files(dir).map(|f| f.0).collect();
+        files.sort();
+        res = files.iter().try_for_each(fs::remove_file);
         if res.is_ok() {
             all.remove(dir);
             let _ = fs::remove_dir(dir); // fails while something of the user's is left in it
@@ -1220,27 +1226,12 @@ pub fn delete_show(dir: &Path) -> std::io::Result<()> {
     res
 }
 
-/// What deleting a show folder deletes: its episodes, subtitles and unfinished parts, by
-/// name, sorted. The question before shows them, as a folder of the user's own by that
-/// name may hold episode files of theirs.
-pub fn show_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = (rd.flatten().map(|e| e.path()))
-        .filter(|p| episode_file(p).is_some())
-        .collect();
-    files.sort();
-    files
-}
-
 /// Drops a show folder of ours once nothing is left in it and no download holds it (one
 /// starting may not have written anything yet).
 pub fn drop_if_empty(dir: &Path) -> std::io::Result<()> {
     edit_index(|all| {
-        let empty = fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+        // which it only is once nothing's left in it
         if all.contains_key(dir)
-            && empty
             && let Some(_alone) = unheld(dir)
             && fs::remove_dir(dir).is_ok()
         {
@@ -1261,13 +1252,10 @@ pub fn discard_parts(dir: &Path, eps: &[String]) {
 /// forever. Deleted before it goes on, they're fetched again whole; the finished ones stay.
 fn half_pieces(dir: &Path, ep: &str) -> Vec<PathBuf> {
     let piece = format!(" Episode {ep}.mp4.part-Frag");
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    (rd.flatten().map(|e| e.path()))
+    files_in(dir)
         .filter(|p| {
             // exactly yt-dlp's "….part-Frag<n>.part", nothing of anyone else's
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let name = name(p);
             let n = (name.rsplit_once(&piece)).and_then(|(_, n)| n.strip_suffix(".part"));
             n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
@@ -1276,15 +1264,10 @@ fn half_pieces(dir: &Path, ep: &str) -> Vec<PathBuf> {
 
 /// What downloads of `eps` that didn't finish left in `dir`.
 pub fn parts(dir: &Path, eps: &[String]) -> Vec<PathBuf> {
-    let done: Vec<String> = local_episodes(dir).into_iter().map(|(e, _)| e).collect();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    (rd.flatten().map(|e| e.path()))
-        .filter(|p| {
-            episode_file(p)
-                .is_some_and(|(ep, finished)| !finished && eps.contains(&ep) && !done.contains(&ep))
-        })
+    let done = |ep: &str| episode_in(dir, ep).is_some();
+    episode_files(dir)
+        .filter(|(_, ep, finished)| !finished && eps.contains(ep) && !done(ep))
+        .map(|(path, ..)| path)
         .collect()
 }
 
@@ -1341,17 +1324,11 @@ pub fn drop_half_pieces(dir: &Path, ep: &str) {
 /// stdout (see `Lines`).
 pub fn start_download(src: &Source, ep: &str, dub: bool, dir: &Path) -> Result<Child, String> {
     ani_cli()
-        .args([
-            "-d",
-            "-S",
-            &src.index.to_string(),
-            "-e",
-            ep,
-            &plain(&src.query),
-        ])
+        .args(["-d", "-S", &src.index.to_string()])
+        .args(["-e", ep, &plain(&src.query)])
         .env("ANI_CLI_DOWNLOAD_DIR", dir)
         .env("ANI_CLI_MODE", mode(dub))
-        .env("ANI_CLI_HIST_DIR", cache_dir().join("probe")) // downloading isn't watching
+        .env("ANI_CLI_HIST_DIR", probe_dir()) // downloading isn't watching
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1361,8 +1338,7 @@ pub fn start_download(src: &Source, ep: &str, dub: bool, dir: &Path) -> Result<C
 /// FAKE_SUBS for episode `ep` in `dir`, if it's there and ani-cli found no subtitles for
 /// it.
 pub fn subs_command(m: &Media, src: &Source, dir: &Path, ep: &str, dub: bool) -> Option<Command> {
-    let (_, file) = local_episodes(dir).into_iter().find(|(e, _)| e == ep)?;
-    let vtt = file.with_extension("vtt");
+    let vtt = episode_in(dir, ep)?.with_extension("vtt");
     let page = subs_page(m, src, ep, dub).filter(|_| !vtt.exists())?;
     let mut cmd = Command::new(cache_dir().join("bin/ani-hop-subs"));
     cmd.arg(page)
@@ -1376,12 +1352,12 @@ pub fn subs_command(m: &Media, src: &Source, dir: &Path, ep: &str, dub: bool) ->
 /// Whether a download of episode `ep` into `dir` that ended left its file. ani-cli exits 0
 /// even if yt-dlp failed, so the file is the only reliable signal. One without sound goes.
 pub fn finished(dir: &Path, ep: &str, dub: bool) -> Result<bool, String> {
-    match local_episodes(dir).into_iter().find(|(e, _)| e == ep) {
-        Some((_, file)) if silent(&file) => {
+    match episode_in(dir, ep) {
+        Some(file) if silent(&file) => {
             let _ = delete_episode(&file);
             Err("no sound, its audio track needs a newer ani-cli".into())
         }
-        Some((_, file)) => {
+        Some(file) => {
             let _ = edit_index(|all| {
                 if let Some(d) = all.get_mut(dir) {
                     d.dub.retain(|f| *f != name(&file));
