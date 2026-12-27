@@ -22,7 +22,16 @@ use std::time::{Duration, SystemTime};
 const FAKE_ROFI: &str = r#"#!/bin/sh
 # ani-hop: captures ani-cli's menu instead of showing one
 while [ $# -gt 0 ]; do [ "$1" = -p ] && p="$2"; shift; done
-{ printf '%s\n' "$p"; cat; } > "${ANIHOP_MENU_OUT:-/dev/null}"
+out=${ANIHOP_MENU_OUT:-/dev/null}
+{ printf '%s\n' "$p"; cat; } > "$out"
+# a search that finds one of these titles, one a line: on to its episodes, without a second
+# ani-cli that searches again. Its menu goes aside with the number picked, as the episodes' comes
+# next. ani-hop chooses by itself, so a wrong pick only costs time
+[ -n "$ANIHOP_PICK" ] && case $p in "Select anime"*)
+	n=$(sed '1d; s/^[^ ]* //' "$out" | grep -nixF -e "$ANIHOP_PICK" | head -n 1 | cut -d : -f 1)
+	[ -n "$n" ] && printf '\n%s\n' "$n" >> "$out" && mv "$out" "$out.picked" && printf '%s\n' "$n" && exit
+	;;
+esac
 exit 1
 "#;
 
