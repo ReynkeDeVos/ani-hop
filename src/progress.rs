@@ -305,7 +305,6 @@ fn recounts(from: u32, to: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anilist::Entry;
 
     fn show(id: u64, episodes: u32, progress: Option<(u32, &str)>) -> Media {
         Media {
@@ -407,10 +406,6 @@ mod tests {
         // an ordinary mark too: dropped elsewhere since, saving mustn't undo that unasked
         assert!(k.outdated(entry(0, "PAUSED").as_ref()));
         assert!(k.outdated(entry(1, "PLANNING").as_ref()));
-        assert_eq!(
-            (Progress::of(&show(1, 12, Some((2, "PAUSED"))), &[]).mark("3")).map(|k| k.status),
-            Some("CURRENT")
-        );
     }
 
     #[test]

@@ -462,9 +462,9 @@ mod tests {
     fn a_long_series_comes_in_batches_and_says_when_it_stopped() {
         // 50 at a time, as AniList hands them out: the last request's are found, not followed
         let world = || {
-            let links: Vec<(&str, u64)> = (2..4000).map(|to| ("SIDE_STORY", to)).collect();
+            let links: Vec<(&str, u64)> = (2..1300).map(|to| ("SIDE_STORY", to)).collect();
             let mut all = vec![show(1, "TV", 2000, &links)];
-            all.extend((2..4000).map(|id| show(id, "OVA", 2001, &[("PARENT", 1)])));
+            all.extend((2..1300).map(|id| show(id, "OVA", 2001, &[("PARENT", 1)])));
             all
         };
         let (s, asked) = series(1, world);

@@ -634,6 +634,12 @@ mod tests {
         crate::entries::Entries::new(Arc::new(crate::anilist::Client { token: None })).stamp()
     }
 
+    /// Enter on episode `ep` of a show whose source was checked already.
+    fn enter(playback: &mut Playback, ep: &str, on_disk: bool) -> Start {
+        let lookup = Lookup::Ready(source());
+        playback.start(&show(), ep, on_disk, lookup, prefs("sub"), stamp())
+    }
+
     /// Runs `start`'s attempt; what it played and the steps it went through.
     fn run(script: &Arc<Script>, start: Start) -> (Vec<String>, Vec<Option<&'static str>>) {
         let Start::Run(run) = start else {
@@ -685,24 +691,10 @@ mod tests {
             ..Default::default()
         });
         let mut playback = Playback::new(script.clone());
-        let start = playback.start(
-            &show(),
-            "1",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "1", false);
         assert_eq!(run(&script, start).0, ["file 1"]);
         playback.finish(playback.now().unwrap().attempt, Ok(true));
-        let start = playback.start(
-            &show(),
-            "2",
-            true,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "2", true);
         let (played, steps) = run(&script, start);
         assert_eq!(played, ["stream 2 sub"]);
         assert_eq!(steps, [Some(FETCHING), None]);
@@ -720,14 +712,7 @@ mod tests {
             (playback.ahead(&show(), &source(), "2", prefs("sub"), focus)).is_none(),
             "it's there"
         );
-        let start = playback.start(
-            &show(),
-            "2",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "2", false);
         let (played, steps) = run(&script, start);
         assert_eq!(played, ["hold 2 sub", "replay link 2"]);
         assert_eq!(steps, [Some(OPENING), None]);
@@ -746,14 +731,7 @@ mod tests {
             .ahead(&show(), &source(), "2", prefs("sub"), focus)
             .unwrap())
         .run();
-        let start = playback.start(
-            &show(),
-            "2",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "2", false);
         let (played, steps) = run(&script, start);
         assert_eq!(played, ["hold 2 sub", "stream 2 sub"]);
         assert_eq!(steps, [Some(OPENING), Some(FETCHING), None]);
@@ -770,33 +748,20 @@ mod tests {
             .unwrap())
         .run();
         assert!(script.played.lock().unwrap().is_empty());
-        let start = playback.start(
-            &show(),
-            "2",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "2", false);
         assert_eq!(run(&script, start).0, ["stream 2 sub"]);
     }
 
     #[test]
     fn a_second_enter_while_one_starts_opens_no_second_player() {
         let mut playback = Playback::new(Arc::new(Script::default()));
-        let ready = || Lookup::Ready(source());
-        assert!(matches!(
-            playback.start(&show(), "1", false, ready(), prefs("sub"), stamp()),
-            Start::Run(_)
-        ));
-        let again = playback.start(&show(), "2", false, ready(), prefs("sub"), stamp());
+        assert!(matches!(enter(&mut playback, "1", false), Start::Run(_)));
+        let again = enter(&mut playback, "2", false);
         assert!(matches!(again, Start::Busy(t) if t == "Episode 1 · Show"));
         // once its player is up, another one may start
         let first = playback.now().unwrap().attempt;
         assert!(playback.step(first, None).is_some());
-        let Start::Run(second) =
-            playback.start(&show(), "1", false, ready(), prefs("sub"), stamp())
-        else {
+        let Start::Run(second) = enter(&mut playback, "1", false) else {
             panic!("not started");
         };
         // and the first player's end leaves the second's pop-up alone and knows it's not latest
@@ -823,14 +788,7 @@ mod tests {
         ));
         let since = playback.now().unwrap().since;
         // found: started again, as the same pop-up
-        let start = playback.start(
-            &show(),
-            "1",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        );
+        let start = enter(&mut playback, "1", false);
         assert!(matches!(start, Start::Run(_)));
         playback.give_up(1);
         assert_eq!(
@@ -864,14 +822,7 @@ mod tests {
             Some("Still starting Trailer · Show…")
         );
         assert!(matches!(
-            playback.start(
-                &show(),
-                "1",
-                false,
-                Lookup::Ready(source()),
-                prefs("sub"),
-                stamp(),
-            ),
+            enter(&mut playback, "1", false),
             Start::Busy(t) if t == "Trailer · Show"
         ));
         let shown = std::cell::Cell::new(false);
@@ -900,14 +851,7 @@ mod tests {
         ));
         assert!(playback.now().is_none());
         // while an episode is playing, starting a trailer leaves that episode's attempt intact
-        let Start::Run(ep) = playback.start(
-            &show(),
-            "1",
-            false,
-            Lookup::Ready(source()),
-            prefs("sub"),
-            stamp(),
-        ) else {
+        let Start::Run(ep) = enter(&mut playback, "1", false) else {
             panic!("not started");
         };
         assert!(playback.step(ep.attempt, None).is_some());

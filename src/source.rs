@@ -1168,13 +1168,7 @@ mod tests {
             nth: 1,
             episodes: Vec::new(),
         };
-        let mut all = Sources {
-            known: HashMap::from([(7, cached.clone())]),
-            checked: HashMap::new(),
-            asked: HashMap::new(),
-            tickets: 0,
-            picked: HashSet::new(),
-        };
+        let mut all = Sources::knowing(HashMap::from([(7, cached.clone())]));
         assert!(matches!(all.to_play(7), Lookup::Check(_)), "none runs yet");
         let ticket = all.ask(7).unwrap();
         assert!(
@@ -1196,13 +1190,8 @@ mod tests {
             nth: 1,
             episodes: Vec::new(),
         };
-        let mut all = Sources {
-            known: HashMap::from([(7, src)]),
-            checked: HashMap::from([(7, Instant::now())]),
-            asked: HashMap::new(),
-            tickets: 0,
-            picked: HashSet::new(),
-        };
+        let mut all = Sources::default();
+        all.ready(7, src);
         assert!(matches!(all.lookup(7), Lookup::Ready(_)));
         assert_eq!(all.ask(7), None, "a moment ago");
         // the provider's order may have shifted by now
@@ -1263,11 +1252,10 @@ mod tests {
         assert_eq!(ran(), Ok(true), "someone waits for it");
         // its searches too, with no ani-cli to run: gone before it would start
         focus.waited(0);
-        let m = Media {
+        let mut m = Media {
             id: 1,
             ..Default::default()
         };
-        let mut m = m;
         m.title.romaji = Some("Show".into());
         assert_eq!(resolve_ahead(&m, &focus).unwrap_err(), ABANDONED);
     }
@@ -1305,8 +1293,9 @@ mod tests {
         let first = old.remove("1").unwrap().parts();
         assert_eq!(first, ("q".into(), "HxH".into(), 1));
         let hits: Vec<String> = ["HxH", "Fantasy", "HxH"].map(String::from).into();
-        let nth = hits[..=2].iter().filter(|h| **h == hits[2]).count();
-        let saved = serde_json::to_string(&Pick::Nth("q".into(), hits[2].clone(), nth)).unwrap();
+        // an id no other test uses: the pick goes in the file they share
+        Sources::default().choose(80_003, "q", &hits, 2).unwrap();
+        let saved = serde_json::to_string(&overrides()["80003"]).unwrap();
         assert_eq!(saved, r#"["q","HxH",2]"#);
     }
 

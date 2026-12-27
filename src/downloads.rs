@@ -787,15 +787,50 @@ fn read_queue(path: &Path) -> Result<Vec<Job>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
+    use std::sync::Condvar;
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
+    /// Holds up what comes to it while it's shut: (shut, something came to it shut).
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<(bool, bool)>, Condvar)>);
+
+    impl Gate {
+        fn shut(&self, shut: bool) {
+            *self.0.0.lock().unwrap() = (shut, false);
+            self.0.1.notify_all();
+        }
+        fn pass(&self) {
+            let mut at = self.0.0.lock().unwrap();
+            at.1 = at.0;
+            drop(self.0.1.wait_while(at, |at| at.0).unwrap());
+        }
+        fn holds_one(&self) -> bool {
+            self.0.0.lock().unwrap().1
+        }
+    }
+
     /// Downloads by running `script` with $OUT (the episode file) and $EP, into `root`.
+    #[derive(Default)]
     struct Fake {
         root: PathBuf,
         script: &'static str,
+        /// making the folder ready, and the lookup, wait at these
+        folder: Gate,
+        lookup: Gate,
+        /// finds the show at another entry than `source()`, and only by checking what it had
+        moved: bool,
+    }
+
+    impl Fake {
+        fn new(dir: &Path, script: &'static str) -> Fake {
+            Fake {
+                root: dir.join("dl"),
+                script,
+                ..Default::default()
+            }
+        }
     }
 
     impl Fetch for Fake {
@@ -803,15 +838,16 @@ mod tests {
             self.root.join(m.name())
         }
         fn prepare(&self, m: &Media) -> Result<(PathBuf, ani::Hold), String> {
+            self.folder.pass();
             ani::prepare_in(&self.root, m)
         }
         fn resolve(&self, m: &Media, lookup: Lookup, _: bool) -> Result<Source, String> {
+            self.lookup.pass();
             match lookup {
+                Lookup::Check(_) if self.moved => Ok(Source { nth: 2, ..source() }),
+                _ if self.moved => Err("expected a check of what it had".into()),
                 Lookup::Ready(s) | Lookup::Check(s) => Ok(s),
-                Lookup::Resolve if self.script == OFFLINE => Err("can't reach hianime.at".into()),
-                // a lookup that takes a moment, then can't reach the provider
-                Lookup::Resolve if m.name() == "Unreachable" => {
-                    thread::sleep(Duration::from_millis(300));
+                Lookup::Resolve if self.script == OFFLINE || m.name() == "Unreachable" => {
                     Err("can't reach hianime.at".into())
                 }
                 Lookup::Resolve => Ok(source()),
@@ -895,11 +931,11 @@ mod tests {
     type Done = Receiver<(String, Result<(), String>)>;
 
     fn queue(dir: &Path, name: &str, script: &'static str) -> (Queue, Done) {
+        queue_with(dir, name, Fake::new(dir, script))
+    }
+
+    fn queue_with(dir: &Path, name: &str, fetch: Fake) -> (Queue, Done) {
         let (tx, rx) = mpsc::channel();
-        let fetch = Fake {
-            root: dir.join("dl"),
-            script,
-        };
         let q = Queue::start(dir.join("queue"), name.into(), fetch, move |l, r| {
             let _ = tx.send((l, r));
         });
@@ -944,15 +980,16 @@ mod tests {
         wait("downloading", || running(&q, "1"));
         let part = dir.join("dl/Show/Show Episode 1.mp4.part");
         wait("a piece", || part.exists());
+        // SLOW finishes 2 at once, as if it was stopped before
+        fs::write(dir.join("dl/Show/Show Episode 2.mp4.again"), "").unwrap();
         q.stop(&show(), &["1".into()], None, &[]).unwrap();
         wait("its piece deleted", || !part.exists());
         assert!(q.snapshot().now.is_none() && q.snapshot().pending == 0);
-        assert!(
-            done.recv_timeout(Duration::from_millis(300)).is_err(),
-            "no toast"
-        );
+        q.enqueue(job(&["2"])).unwrap();
+        let next = done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next, ("Show E2".into(), Ok(())), "no toast of 1");
         assert!(!dir.join("queue/a.json").exists());
-        // the claim of an episode not on disk stays: deleting it could let two own it
+        // the claim of 1, not on disk, stays: deleting it could let two own it
         let locks = fs::read_dir(dir.join("queue/locks")).unwrap().count();
         assert_eq!(locks, 1);
         clean(&dir);
@@ -970,7 +1007,10 @@ mod tests {
         assert!(q.pause(ID.get(), "1"));
         let s = q.snapshot();
         assert!(s.paused && s.pending == 2 && s.now.is_some_and(|n| n.ep == "1"));
-        assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+        // a toast of the pause would come before the one below
+        wait("let go", || {
+            q.try_claim(part.parent().unwrap(), "1").unwrap().is_some()
+        });
         assert!(part.exists(), "kept");
         q.resume();
         let t = Duration::from_secs(10);
@@ -1000,8 +1040,7 @@ mod tests {
         // stands in for the real one: says it started, then only ends when it's stopped
         let helper = ani::cache_dir().join("bin/ani-hop-subs");
         fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        fs::write(&helper, "#!/bin/sh\n: > \"$2.asked\"\nexec sleep 30\n").unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        ani::write_helper(&helper, "#!/bin/sh\n: > \"$2.asked\"\nexec sleep 30\n").unwrap();
         let (q, done) = queue(&dir, "a", QUICK);
         let mut with_subs = job(&["1", "2"]);
         with_subs.media.id_mal = Some(1);
@@ -1027,7 +1066,9 @@ mod tests {
         let part = dir.join("dl/Show/Show Episode 1.mp4.part");
         wait("a piece", || running(&q, "1") && part.exists());
         q.quit();
-        wait("stopped", || q.lock().running.is_none());
+        wait("let go", || {
+            q.try_claim(part.parent().unwrap(), "1").unwrap().is_some()
+        });
         let (next, done) = queue(&dir, "next", QUICK);
         let (jobs, files) = next.leftovers();
         assert_eq!((jobs.len(), files.len()), (1, 1));
@@ -1060,6 +1101,18 @@ mod tests {
             b.discard(&dir.join("dl/Show"), &["1".into()]);
             !part.exists()
         });
+        clean(&dir);
+    }
+
+    #[test]
+    fn stopping_deletes_nothing_in_a_folder_of_the_users_own() {
+        let dir = temp("users");
+        let (q, _) = queue(&dir, "a", QUICK);
+        let theirs = dir.join("dl/Show/Show Episode 1.mp4.part");
+        fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        fs::write(&theirs, "x").unwrap();
+        q.stop(&show(), &["1".into()], None, &[]).unwrap();
+        assert!(theirs.exists());
         clean(&dir);
     }
 
@@ -1149,7 +1202,6 @@ mod tests {
         assert!(mine.exists(), "it holds the queue now");
         assert_eq!(read_queue(&mine).unwrap().len(), 1);
         q.quit();
-        wait("stopped", || q.lock().running.is_none());
         // dropped, it holds this one's own queue: kept while that has something, else gone
         let (q, _) = queue(&dir.join("other"), "me", SLOW);
         let mine = dir.join("other/queue/me.json");
@@ -1164,49 +1216,16 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].eps.as_deref(), Some(&["2".to_string()][..]));
         q.quit();
-        wait("stopped", || q.lock().running.is_none());
         clean(&dir);
-    }
-
-    /// Downloads like `Fake`, once its folder's ready, which takes until it's told to go on.
-    struct SlowFolder(Fake, Arc<(Mutex<bool>, std::sync::Condvar)>);
-
-    impl Fetch for SlowFolder {
-        fn folder(&self, m: &Media) -> PathBuf {
-            self.0.folder(m)
-        }
-        fn prepare(&self, m: &Media) -> Result<(PathBuf, ani::Hold), String> {
-            let (go, told) = &*self.1;
-            let mut go = go.lock().unwrap();
-            while !*go {
-                go = told.wait(go).unwrap();
-            }
-            drop(go);
-            self.0.prepare(m)
-        }
-        fn resolve(&self, m: &Media, lookup: Lookup, all: bool) -> Result<Source, String> {
-            self.0.resolve(m, lookup, all)
-        }
-        fn start(&self, s: &Source, ep: &str, dub: bool, dir: &Path) -> Result<Child, String> {
-            self.0.start(s, ep, dub, dir)
-        }
     }
 
     #[test]
     fn a_disk_asleep_holds_up_neither_the_screens_nor_a_pause_or_stop() {
         let dir = temp("asleep");
-        let go = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let fetch = SlowFolder(
-            Fake {
-                root: dir.join("dl"),
-                script: QUICK,
-            },
-            go.clone(),
-        );
-        let (tx, done) = mpsc::channel();
-        let q = Queue::start(dir.join("queue"), "a".into(), fetch, move |l, r| {
-            let _ = tx.send((l, r));
-        });
+        let fetch = Fake::new(&dir, QUICK);
+        let folder = fetch.folder.clone();
+        folder.shut(true);
+        let (q, done) = queue_with(&dir, "a", fetch);
         q.enqueue(job(&["1", "2"])).unwrap();
         wait("getting its folder ready", || q.snapshot().now.is_some());
         // the screens read the queue every frame, while the disk wakes up
@@ -1217,12 +1236,9 @@ mod tests {
         assert!(!q.pause(ID.get(), "2"), "another episode's getting ready");
         // pausing now counts: nothing's started by the time the folder's ready
         assert!(q.pause(ID.get(), "1"));
-        *go.0.lock().unwrap() = true;
-        go.1.notify_all();
-        wait("back to waiting", || {
-            q.lock().now.is_none() || q.snapshot().paused
-        });
-        assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+        folder.shut(false);
+        // gone once it's decided: started, or back to waiting. A toast would come before 1's
+        wait("decided", || q.lock().preparing.is_none());
         assert!(q.lock().running.is_none() && q.snapshot().pending == 2);
         assert!(!dir.join("dl/Show/Show Episode 1.mp4").exists());
         q.resume();
@@ -1243,64 +1259,30 @@ mod tests {
         clean(&dir);
     }
 
-    /// Downloads like `Fake`, with a lookup that takes until it's told to go on.
-    struct SlowLookup(Fake, Arc<(Mutex<bool>, std::sync::Condvar)>);
-
-    impl Fetch for SlowLookup {
-        fn folder(&self, m: &Media) -> PathBuf {
-            self.0.folder(m)
-        }
-        fn prepare(&self, m: &Media) -> Result<(PathBuf, ani::Hold), String> {
-            self.0.prepare(m)
-        }
-        fn resolve(&self, m: &Media, lookup: Lookup, all: bool) -> Result<Source, String> {
-            let (go, told) = &*self.1;
-            let mut go = go.lock().unwrap();
-            while !*go {
-                go = told.wait(go).unwrap();
-            }
-            drop(go);
-            self.0.resolve(m, lookup, all)
-        }
-        fn start(&self, s: &Source, ep: &str, dub: bool, dir: &Path) -> Result<Child, String> {
-            self.0.start(s, ep, dub, dir)
-        }
-    }
-
     #[test]
     fn a_pause_counts_while_a_resumed_download_gets_its_source_checked() {
         let dir = temp("recheckpause");
-        let go = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
-        let fetch = SlowLookup(
-            Fake {
-                root: dir.join("dl"),
-                script: SLOW,
-            },
-            go.clone(),
-        );
-        let (tx, done) = mpsc::channel();
-        let q = Queue::start(dir.join("queue"), "a".into(), fetch, move |l, r| {
-            let _ = tx.send((l, r));
-        });
+        let fetch = Fake::new(&dir, SLOW);
+        let lookup = fetch.lookup.clone();
+        let (q, done) = queue_with(&dir, "a", fetch);
         q.enqueue(job(&["1"])).unwrap();
         let part = dir.join("dl/Show/Show Episode 1.mp4.part");
         wait("a piece", || running(&q, "1") && part.exists());
         assert!(q.pause(ID.get(), "1"));
-        wait("paused", || q.lock().running.is_none());
-        // the worker has seen it end and gone back to waiting
-        assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+        // the worker has seen it end; a toast of this pause or the next would come first below
+        wait("let go", || {
+            q.try_claim(part.parent().unwrap(), "1").unwrap().is_some()
+        });
         // the lookup after a resume takes a while, and the screen offers Pause all along
-        *go.0.lock().unwrap() = false;
+        lookup.shut(true);
         q.resume();
         wait("looking it up", || q.lock().preparing.is_some());
         assert!(!q.pause(ID.get(), "2"), "not that one");
         assert!(q.pause(ID.get(), "1"), "counts");
-        *go.0.lock().unwrap() = true;
-        go.1.notify_all();
+        lookup.shut(false);
         wait("back to waiting", || q.lock().preparing.is_none());
         assert!(q.snapshot().paused && q.lock().running.is_none());
         assert!(part.exists(), "kept");
-        assert!(done.recv_timeout(Duration::from_millis(200)).is_err());
         // resumed once more, it goes on; SLOW finishes its second try
         q.resume();
         let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1332,36 +1314,14 @@ mod tests {
         clean(&dir);
     }
 
-    /// Finds the show at another provider entry than `Fake` has, and lets through what it's given.
-    struct Moved(Fake, Mutex<Vec<String>>);
-
-    impl Fetch for Moved {
-        fn folder(&self, m: &Media) -> PathBuf {
-            self.0.folder(m)
-        }
-        fn prepare(&self, m: &Media) -> Result<(PathBuf, ani::Hold), String> {
-            self.0.prepare(m)
-        }
-        fn resolve(&self, _: &Media, lookup: Lookup, _: bool) -> Result<Source, String> {
-            let Lookup::Check(s) = lookup else {
-                return Err("expected a check of what it had".into());
-            };
-            self.1.lock().unwrap().push(s.title.clone());
-            Ok(Source { nth: 2, ..source() })
-        }
-        fn start(&self, s: &Source, ep: &str, dub: bool, dir: &Path) -> Result<Child, String> {
-            self.0.start(s, ep, dub, dir)
-        }
-    }
-
     #[test]
     fn a_restart_goes_on_from_its_source_and_starts_over_if_that_moved() {
         let dir = temp("restart");
         let (q, _) = queue(&dir, "a", SLOW);
         q.enqueue(job(&["1"])).unwrap();
-        wait("downloading", || running(&q, "1"));
+        let part = dir.join("dl/Show/Show Episode 1.mp4.part");
+        wait("a piece", || running(&q, "1") && part.exists());
         q.quit();
-        wait("stopped", || q.lock().running.is_none());
         let saved = read_queue(&q.file()).unwrap();
         assert_eq!(saved[0].source.as_ref().unwrap().title, source().title);
         // back from the file, it gets that source checked, whatever's picked by now
@@ -1371,19 +1331,12 @@ mod tests {
         assert!(matches!(&restored.lookup, Lookup::Check(s) if s.title == source().title));
 
         // the provider no longer has it there: what it got is from another entry, and goes
-        let (tx, done) = mpsc::channel();
-        let fetch = Moved(
-            Fake {
-                root: dir.join("dl"),
-                script: QUICK,
-            },
-            Mutex::default(),
-        );
-        let part = dir.join("dl/Show/Show Episode 1.mp4.part");
         assert!(part.exists() && ani::ours(&dir.join("dl/Show")));
-        let q = Queue::start(dir.join("queue2"), "b".into(), fetch, move |l, r| {
-            let _ = tx.send((l, r));
-        });
+        let moved = Fake {
+            moved: true,
+            ..Fake::new(&dir, QUICK)
+        };
+        let (q, done) = queue_with(&dir.join("next"), "b", moved);
         restored.lookup = Lookup::Resolve;
         q.enqueue(restored).unwrap();
         let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1395,61 +1348,34 @@ mod tests {
     #[test]
     fn a_job_that_waited_gets_its_source_checked_again() {
         let dir = temp("recheck");
-        let (tx, done) = mpsc::channel();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        struct Seen(Fake, Arc<Mutex<Vec<&'static str>>>);
-        impl Fetch for Seen {
-            fn folder(&self, m: &Media) -> PathBuf {
-                self.0.folder(m)
-            }
-            fn prepare(&self, m: &Media) -> Result<(PathBuf, ani::Hold), String> {
-                self.0.prepare(m)
-            }
-            fn resolve(&self, m: &Media, lookup: Lookup, all: bool) -> Result<Source, String> {
-                self.1.lock().unwrap().push(match &lookup {
-                    Lookup::Ready(_) => "ready",
-                    Lookup::Check(_) => "check",
-                    Lookup::Resolve => "resolve",
-                });
-                self.0.resolve(m, lookup, all)
-            }
-            fn start(&self, s: &Source, ep: &str, dub: bool, dir: &Path) -> Result<Child, String> {
-                self.0.start(s, ep, dub, dir)
-            }
-        }
-        let fetch = Seen(
-            Fake {
-                root: dir.join("dl"),
-                script: QUICK,
-            },
-            seen.clone(),
-        );
-        let q = Queue::start(dir.join("queue"), "a".into(), fetch, move |l, r| {
-            let _ = tx.send((l, r));
-        });
-        let mut j = job(&["1"]);
-        j.lookup = Lookup::Ready(source());
-        q.enqueue(j).unwrap();
-        done.recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .1
-            .unwrap();
-        assert_eq!(*seen.lock().unwrap(), ["check"]);
+        // only a check finds it there, and the job says its source is ready
+        let moved = Fake {
+            moved: true,
+            ..Fake::new(&dir, QUICK)
+        };
+        let (q, done) = queue_with(&dir, "a", moved);
+        q.enqueue(job(&["1"])).unwrap();
+        let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(res, Ok(()));
         clean(&dir);
     }
 
     #[test]
     fn a_show_stopped_while_looked_up_doesnt_pause_the_next() {
         let dir = temp("cancelled");
-        let (q, done) = queue(&dir, "a", QUICK);
+        let fetch = Fake::new(&dir, QUICK);
+        let lookup = fetch.lookup.clone();
+        lookup.shut(true);
+        let (q, done) = queue_with(&dir, "a", fetch);
         let mut slow = job(&["1"]);
         slow.media.id += 1;
         slow.media.title.romaji = Some("Unreachable".into());
         slow.lookup = Lookup::Resolve;
         q.enqueue(slow.clone()).unwrap();
-        thread::sleep(Duration::from_millis(50)); // being looked up
+        wait("being looked up", || lookup.holds_one());
         q.stop(&slow.media, &["1".into()], None, &[]).unwrap();
         q.enqueue(job(&["2"])).unwrap();
+        lookup.shut(false);
         let (label, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             (label.as_str(), res),
@@ -1464,7 +1390,7 @@ mod tests {
     fn going_offline_pauses_downloads_and_keeps_them() {
         // the show can't be looked up, its episode can't be fetched, or the connection goes
         // while ffmpeg downloads it
-        for (name, lookup, script, said) in [
+        let cases = [
             ("offline-lookup", Lookup::Resolve, OFFLINE, "hianime.at"),
             (
                 "offline-episode",
@@ -1478,23 +1404,29 @@ mod tests {
                 CUT_OFF,
                 "vault-12.owocdn.top",
             ),
-        ] {
-            let dir = temp(name);
-            let (q, done) = queue(&dir, "a", script);
-            let mut j = job(&["1", "2"]);
-            j.lookup = lookup;
-            q.enqueue(j).unwrap();
-            let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(res, Err(format!("can't reach {said}")));
-            wait("paused", || q.snapshot().paused);
-            let quiet = done.recv_timeout(Duration::from_millis(300));
-            assert!(quiet.is_err(), "{name}: one error, then it waits");
-            assert_eq!(q.snapshot().pending, 2, "{name}: nothing dropped");
-            let saved = read_queue(&q.file()).unwrap();
-            assert_eq!(saved[0].eps.as_deref(), Some(&["1".into(), "2".into()][..]));
-            q.quit();
-            clean(&dir);
-        }
+        ];
+        // side by side, as each waits to hear nothing more
+        thread::scope(|s| {
+            for (name, lookup, script, said) in cases {
+                s.spawn(move || {
+                    let dir = temp(name);
+                    let (q, done) = queue(&dir, "a", script);
+                    let mut j = job(&["1", "2"]);
+                    j.lookup = lookup;
+                    q.enqueue(j).unwrap();
+                    let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert_eq!(res, Err(format!("can't reach {said}")));
+                    wait("paused", || q.snapshot().paused);
+                    let quiet = done.recv_timeout(Duration::from_millis(300));
+                    assert!(quiet.is_err(), "{name}: one error, then it waits");
+                    assert_eq!(q.snapshot().pending, 2, "{name}: nothing dropped");
+                    let saved = read_queue(&q.file()).unwrap();
+                    assert_eq!(saved[0].eps.as_deref(), Some(&["1".into(), "2".into()][..]));
+                    q.quit();
+                    clean(&dir);
+                });
+            }
+        });
     }
 
     #[test]
@@ -1536,8 +1468,7 @@ mod tests {
     fn a_whole_show_job_with_a_cached_source_lists_the_episodes_out_now() {
         if std::env::var_os("ANIHOP_CHILD").is_some() {
             fs::create_dir_all(ani::cache_dir().join("probe")).unwrap();
-            let mut cached = source();
-            cached.episodes = vec!["1".into(), "2".into()];
+            let cached = source();
             let eps = |all| {
                 let lookup = Lookup::Check(cached.clone());
                 AniCli.resolve(&show(), lookup, all).unwrap().episodes
@@ -1554,9 +1485,7 @@ mod tests {
         // answers ani-cli's menus straight into the file ani-hop's rofi stand-in writes
         let stub = "#!/bin/sh\ncase \"$1\" in\n-S) printf 'Select episode: \\n1\\n2\\n3\\n' ;;\n*) printf 'Select anime: \\n1 Show\\n2 Other\\n' ;;\nesac > \"$ANIHOP_MENU_OUT\"\nexit 1\n";
         fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::write(dir.join("bin/ani-cli"), stub).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.join("bin/ani-cli"), fs::Permissions::from_mode(0o755)).unwrap();
+        ani::write_helper(&dir.join("bin/ani-cli"), stub).unwrap();
         let path = format!(
             "{}:{}",
             dir.join("bin").display(),

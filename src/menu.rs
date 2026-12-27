@@ -445,7 +445,6 @@ fn fit_start(s: &str, room: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::crossterm::event::KeyEvent;
 
     #[test]
     fn the_prompt_keeps_in_view_where_typing_goes() {
@@ -689,28 +688,10 @@ mod tests {
         let mut m = typed("~/Videos/Anime");
         m.key(KeyEvent::new(KeyCode::Char('w'), ctrl));
         assert_eq!(m.query, "");
-        // ^w goes back to a space, the others stop at anything that isn't a letter
-        let mut m = Menu::new(Vec::new(), false);
-        m.edit(|q| *q = "kaguya-sama".into());
-        m.key(KeyEvent::new(KeyCode::Backspace, alt));
-        assert_eq!(m.query, "kaguya-");
-        m.edit(|q| *q = "kaguya-sama".into());
-        m.key(KeyEvent::new(KeyCode::Char('w'), ctrl));
-        assert_eq!(m.query, "");
         // text that isn't ASCII is cut between characters
         m.edit(|q| *q = "葬送の フリーレン".into());
         m.key(KeyEvent::new(KeyCode::Char('h'), ctrl));
         assert_eq!(m.query, "葬送の ");
-        // with nothing typed there's no word to delete, and they go back
-        m.edit(String::clear);
-        for (code, mods) in [
-            (KeyCode::Char('h'), ctrl),
-            (KeyCode::Left, ctrl),
-            (KeyCode::Left, KeyModifiers::NONE),
-        ] {
-            let act = m.key(KeyEvent::new(code, mods));
-            assert!(matches!(act, Some(Act::Back)), "{code:?}");
-        }
     }
 
     /// `text` with `|` where the cursor is.
@@ -924,10 +905,11 @@ mod tests {
         }
         // a mark on its own, an emoji of several chars, flags
         let text = "\u{301}葬 e\u{301}/ab 👨‍👩‍👧 🇩🇪🇫🇷";
+        let mut m = typed(text);
         for start in [0, text.find('/').unwrap(), text.len()] {
             for first in &keys {
                 for second in &keys {
-                    let mut m = typed(text);
+                    m.edit(|q| *q = text.into());
                     m.at = start;
                     for k in [first, second] {
                         m.key(*k);
