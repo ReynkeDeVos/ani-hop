@@ -449,7 +449,7 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
         View::Shows(..) | View::Sources(..) | View::Main
     );
     let selected = m.state.selected();
-    // before anything is in it, it stays scrolled to where it was
+    // no rows, or no room for one
     if m.matches.is_empty() || list_area.is_empty() {
         return;
     }
