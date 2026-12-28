@@ -1026,11 +1026,12 @@ mod tests {
         assert_eq!(res, Err("can't reach youtube.com".into()));
         assert!(!shown && since.elapsed() < Duration::from_secs(3));
 
-        // once VO: arrives, the watchdog disarms and it plays past the limit
+        // once VO: arrives, the watchdog disarms and it plays past the limit, which leaves a
+        // busy machine time to start it
         let mut playing = Command::new("sh");
-        playing.args(["-c", "echo 'VO: [gpu] 1920x1080'; sleep 0.3"]);
+        playing.args(["-c", "echo 'VO: [gpu] 1920x1080'; sleep 0.8"]);
         let mut shown = false;
-        let res = run_trailer(playing, url, Duration::from_millis(100), || shown = true);
+        let res = run_trailer(playing, url, Duration::from_millis(500), || shown = true);
         assert!(res.is_ok() && shown);
     }
 }

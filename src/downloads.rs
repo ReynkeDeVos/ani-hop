@@ -853,7 +853,10 @@ mod tests {
                 Lookup::Resolve => Ok(source()),
             }
         }
-        fn start(&self, _: &Source, ep: &str, _: bool, dir: &Path) -> Result<Child, String> {
+        fn start(&self, src: &Source, ep: &str, _: bool, dir: &Path) -> Result<Child, String> {
+            if self.moved && src.nth != 2 {
+                return Err("started from a source nobody checked".into());
+            }
             let out = dir.join(format!("Show Episode {ep}.mp4"));
             Command::new("sh")
                 .args(["-c", self.script])
@@ -1012,6 +1015,8 @@ mod tests {
             q.try_claim(part.parent().unwrap(), "1").unwrap().is_some()
         });
         assert!(part.exists(), "kept");
+        assert_eq!(q.snapshot().pending, 2, "1 waits for the resume");
+        assert!(!dir.join("dl/Show/Show Episode 1.mp4").exists());
         q.resume();
         let t = Duration::from_secs(10);
         assert_eq!(done.recv_timeout(t).unwrap(), ("Show E1".into(), Ok(())));
@@ -1283,6 +1288,8 @@ mod tests {
         wait("back to waiting", || q.lock().preparing.is_none());
         assert!(q.snapshot().paused && q.lock().running.is_none());
         assert!(part.exists(), "kept");
+        assert_eq!(q.snapshot().pending, 1, "it waits for the resume");
+        assert!(!dir.join("dl/Show/Show Episode 1.mp4").exists());
         // resumed once more, it goes on; SLOW finishes its second try
         q.resume();
         let (_, res) = done.recv_timeout(Duration::from_secs(10)).unwrap();
