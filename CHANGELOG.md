@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.14.1 – 2026-12-28
+
+### Changed
+
+- Every package ani-hop is built with is up to date. Connections to AniList now use a newer encryption library, which makes the download about 0.5 MB bigger.
+
+### Fixed
+
+- If the provider ever finds a show but lists no episodes for it, ani-hop keeps the episodes it already knew.
+
 ## 0.14.0 – 2026-12-28
 
 ### Changed
