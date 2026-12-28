@@ -102,4 +102,4 @@ Like mal-tui and anitrack, ani-hop leaves finding streams to `ani-cli`, so when 
 
 <sub>Curious how the code is structured? Here is the architecture diagram:</sub>
 
-<a href="architecture.png"><img src="architecture.png" alt="Architecture diagram: how ani-hop's modules, ani-cli, mpv and AniList fit together" width="240"></a>
+<a href="architecture.png"><img src="architecture.png" alt="Architecture diagram: how ani-hop's modules, ani-cli, mpv and AniList fit together" width="200"></a>
