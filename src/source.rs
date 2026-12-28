@@ -689,11 +689,13 @@ fn resolved_path() -> PathBuf {
 pub fn locate(m: &Media, src: &Source) -> Result<Source, String> {
     let (hits, eps) = search(&src.query)?;
     // cached before `resolve` doubted a single hit of another length (86's 2nd season)
-    if let Some(better) = eps.and_then(|eps| recount(m, &eps)) {
+    if let Some(better) = eps.as_ref().and_then(|eps| recount(m, eps)) {
         return Ok(better);
     }
+    // a single hit comes with its episodes as they are now
+    let eps = eps.unwrap_or_else(|| src.episodes.clone());
     match position(src, &hits) {
-        Some(index) => Ok(Source::at(&src.query, &hits, index, src.episodes.clone())),
+        Some(index) => Ok(Source::at(&src.query, &hits, index, eps)),
         None => resolve(m),
     }
 }
@@ -1408,6 +1410,16 @@ mod tests {
             // a broken letter in another title changes nothing (some systems' grep and sed give
             // up on it, which costs a second run)
             assert_eq!(find(&show(10, "Broken", 9)).0, Ok((9, 1, 9)));
+            // a single hit known with 2 episodes, before the 3rd aired
+            let known = Source {
+                query: "Alone".into(),
+                index: 1,
+                title: "Alone".into(),
+                nth: 1,
+                episodes: vec!["1".into(), "2".into()],
+            };
+            let now = locate(&show(11, "Alone", 3), &known).unwrap();
+            assert_eq!(now.episodes, ["1", "2", "3"]);
             // a search alone stays one
             let _ = fs::remove_file(&log);
             assert_eq!(search("q").unwrap(), (all.to_vec(), None));
@@ -1423,7 +1435,7 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$*" | sed 's/^\(-S [0-9]*\) .*/\1 q/; s/^[^-].*/q/' >> "$HOME/log"
 [ "$1" = Broken ] && more='8 B\377d\n9 Broken\n'
-if [ "$1" = -S ]; then n=$2; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
+if [ "$1" = -S ]; then n=$2; elif [ "$1" = Alone ]; then n=3; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
 case $n in
 '') echo 'Invalid anime selection' >&2; exit 1 ;;
 1 | 5) exit 0 ;;

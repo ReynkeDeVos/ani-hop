@@ -431,7 +431,7 @@ fn main() -> std::io::Result<()> {
             while event::poll(wait)? {
                 match event::read()? {
                     Event::Key(k) => app.on_key(k),
-                    Event::Paste(s) => app.top().menu.paste(&s),
+                    Event::Paste(s) => app.on_paste(&s),
                     _ => {}
                 }
                 (wait, dirty) = (Duration::ZERO, true);
@@ -1619,6 +1619,11 @@ impl App {
             }
             View::Input(_) => Vec::new(),
         }
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        self.continuing = None; // as after a key
+        self.top().menu.paste(text);
     }
 
     fn on_key(&mut self, k: KeyEvent) {
@@ -4085,6 +4090,13 @@ mod tests {
         parts_came(&mut app, &m, Ok(Vec::new()));
         assert!(app.playback.now().is_none(), "the cursor went elsewhere");
         assert!(matches!(app.top().view, View::Show(_)));
+        // so does pasting
+        let m = show(50_279, 12, Some(5));
+        let mut app = app_on_parts(&m, 22);
+        enter(&mut app);
+        app.on_paste("trailer");
+        parts_came(&mut app, &m, Ok(Vec::new()));
+        assert!(app.playback.now().is_none());
     }
 
     #[test]
