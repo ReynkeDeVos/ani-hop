@@ -356,7 +356,7 @@ pub fn default_root() -> PathBuf {
 pub fn set_download_root(dir: &str) -> Result<PathBuf, String> {
     let dir = dir.trim();
     if dir.is_empty() {
-        let _ = fs::remove_file(root_path());
+        remove(&root_path()).map_err(|e| format!("{}: {e}", tilde(&root_path())))?;
         return Ok(default_root());
     }
     let path = match dir.strip_prefix("~") {
@@ -1490,7 +1490,7 @@ fn left(secs: f64) -> String {
     let m = (s + 30) / 60;
     match s {
         0..60 => format!("{s}s left"),
-        60..3600 => format!("{m}m left"),
+        _ if m < 60 => format!("{m}m left"),
         _ => format!("{}h {}m left", m / 60, m % 60),
     }
 }
@@ -2194,6 +2194,8 @@ watch["time-pos"](nil, 30)
             so_far("00:10:00.0", Some(20000.0), Some(1.0)),
             "3% · 5h 23m left"
         );
+        assert_eq!(left(3569.0), "59m left");
+        assert_eq!(left(3570.0), "1h 0m left", "not 60m");
         assert_eq!(so_far("00:26:16.0", Some(1693.1), None), "93%");
         assert_eq!(so_far("00:28:14.0", Some(1693.1), Some(8.0)), "100%");
         assert_eq!(so_far("00:06:45.000000", None, Some(8.0)), "06:45 so far");
@@ -2242,6 +2244,22 @@ watch["time-pos"](nil, 30)
             subs_page(&m(Some(1), Some(24), done), &src, "1", false),
             None
         );
+    }
+
+    #[test]
+    fn a_download_folder_that_cant_be_reset_says_so() {
+        if std::env::var_os("ANIHOP_CHILD").is_some() {
+            assert_eq!(set_download_root(""), Ok(default_root()), "none was set");
+            // a folder where the file goes can't be removed as one
+            fs::create_dir_all(root_path()).unwrap();
+            assert!(set_download_root("").is_err());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ani-hop-reset-{}", std::process::id()));
+        let env = [("XDG_CONFIG_HOME", dir.clone().into_os_string())];
+        let name = "ani::tests::a_download_folder_that_cant_be_reset_says_so";
+        assert!(crate::in_child(name, &env));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

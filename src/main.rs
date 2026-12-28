@@ -230,6 +230,8 @@ enum Msg {
     ),
     /// the downloaded shows as AniList has them now
     Local(Stamp, Result<Vec<Media>, String>),
+    /// those are saved
+    LocalKept,
     /// Watching as AniList has it now, for the Continue row: whose, when asked, the answer
     Watching(u64, Stamp, Result<Vec<Media>, String>, lists::Ask),
     /// the next page of a ranking
@@ -2490,7 +2492,8 @@ impl App {
 
     /// Hands a background result to the screen that waited on it, through `set`. On failure
     /// the screen goes away, unless it already shows something (cached entries stay usable
-    /// offline), and says why.
+    /// offline), and says why. What came on top of it, like the question about the episode just
+    /// played, stays.
     fn fill(&mut self, id: u64, set: impl FnOnce(&mut View) -> Result<(), String>) {
         let Some(pos) = self.stack.iter().position(|s| s.id == id) else {
             return;
@@ -2503,7 +2506,7 @@ impl App {
             }
             Err(e) => {
                 if self.stack[pos].menu.items.is_empty() {
-                    self.stack.truncate(pos);
+                    self.stack.remove(pos);
                 }
                 // none for an earlier login's answer
                 if !e.is_empty() {
@@ -2535,10 +2538,15 @@ impl App {
             Msg::Local(stamp, res) => {
                 // offline is when downloads are watched: no error for that
                 if let Ok(fresh) = self.observed(stamp, res) {
-                    ani::refresh_shows(&fresh);
-                    self.refresh();
+                    self.rebuild();
+                    // a download holds the index while it waits for a disk asleep
+                    self.spawn(move || {
+                        ani::refresh_shows(&fresh);
+                        Msg::LocalKept
+                    });
                 }
             }
+            Msg::LocalKept => self.refresh(),
             Msg::More(id, stamp, res) => {
                 let res = self.observed(stamp, res);
                 let mut first = None; // Some(None): the page brought nothing new
@@ -2783,9 +2791,8 @@ impl App {
                 };
                 self.toast(n.text.clone(), n.error);
                 // its list status question is answered, not another show's
-                if matches!(&self.top().view, View::Status(s) if Some(s.id) == n.closes) {
-                    self.stack.pop();
-                }
+                let answered =
+                    matches!(&self.top().view, View::Status(s) if Some(s.id) == n.closes);
                 // what went wrong comes first; it's still next
                 if notices.iter().any(|n| n.error) {
                     self.continuing = None;
@@ -2797,7 +2804,10 @@ impl App {
                         false => self.update_last_played(m),
                     }
                 }
-                self.refresh();
+                match answered {
+                    true => self.pop(1), // and a play that waited for the page goes on
+                    false => self.refresh(),
+                }
                 self.continue_play();
                 self.preload_next();
             }
@@ -3252,6 +3262,35 @@ mod tests {
     }
 
     #[test]
+    fn a_play_that_waited_under_the_list_status_starts_once_that_is_saved() {
+        let m = show(50_009, 12, Some(3));
+        let mut app = app_on_list(&m);
+        app.open_show(m.clone());
+        enter(&mut app);
+        assert_eq!(step(&app), Some(SEARCHING));
+        app.push("List status", View::Status(m.clone()));
+        app.on_msg(Msg::Resolved(m.clone(), 1, Ok(source(12))));
+        assert!(app.playback.now().is_none(), "not under a question");
+        let work = app.entries.begin(Change::Status(m, "PAUSED".into()));
+        app.on_msg(Msg::Entry(vec![work.run()]));
+        assert!(matches!(app.top().view, View::Show(_)));
+        assert_eq!(step(&app), Some("fetching the stream"));
+    }
+
+    #[test]
+    fn a_list_that_fails_to_load_leaves_the_question_on_top_of_it() {
+        let mut app = app();
+        let m = show(50_010, 12, Some(3));
+        let list = app.push("Search", View::Shows(List::related(m.id, None)));
+        app.ask_watched(m, "4".into());
+        app.fill(list, |_| Err("Can't reach AniList".into()));
+        assert!(matches!(app.top().view, View::Confirm(_)), "still asked");
+        assert_eq!(toast(&app), Some(("Can't reach AniList", true)));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.top().view, View::Main), "the empty list went");
+    }
+
+    #[test]
     fn a_failed_lookup_leaves_the_known_source_to_play_without_a_word() {
         let mut app = app();
         let m = show(50_003, 12, None);
@@ -3673,6 +3712,13 @@ mod tests {
         app.on_msg(Msg::Scanned(Vec::new()));
         assert!(app.local.is_empty());
         assert_eq!(app.downloaded.as_ref().map(Vec::len), Some(0));
+        // AniList's details are saved in the background too, then it looks again
+        assert_eq!(app.scanning, None);
+        let stamp = app.entries.stamp();
+        app.on_msg(Msg::Local(stamp, Ok(vec![m])));
+        assert_eq!(app.scanning, None);
+        app.on_msg(Msg::LocalKept);
+        assert_eq!(app.scanning, Some(false));
     }
 
     #[test]

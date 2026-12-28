@@ -49,7 +49,8 @@ pub type Key = (Size, (u16, u16));
 enum Cover {
     Loading(Key),
     Ready(Key, Poster),
-    Failed,
+    /// until when it isn't tried again
+    Failed(Instant),
 }
 
 /// What the terminal is told: kitty's escape sequences, or a recording in tests.
@@ -157,7 +158,7 @@ impl<T: Terminal> Posters<T> {
         let key = (self.size, self.cell);
         let fresh = match self.covers.get(&m.id) {
             Some(Cover::Loading(k) | Cover::Ready(k, _)) => *k == key,
-            Some(Cover::Failed) => true,
+            Some(Cover::Failed(until)) => Instant::now() < *until,
             None => false,
         };
         let busy = (self.covers.values())
@@ -168,9 +169,9 @@ impl<T: Terminal> Posters<T> {
         }
         // nobody would read (and delete) the pixel files; the cover color stands in
         if self.off {
-            self.covers.insert(m.id, Cover::Failed);
             return None;
         }
+        let url = m.cover_image.extra_large.clone()?;
         // shortcut: the terminal keeps ~3 MB per poster; past 60 they all go and reload from
         // the disk cache in ms
         if self.covers.len() > 60 {
@@ -179,10 +180,6 @@ impl<T: Terminal> Posters<T> {
         if let Some(Cover::Ready(_, p)) = self.covers.get(&m.id) {
             self.term.delete(p.id); // resized: the old one is never drawn again
         }
-        let Some(url) = m.cover_image.extra_large.clone() else {
-            self.covers.insert(m.id, Cover::Failed);
-            return None;
-        };
         self.covers.insert(m.id, Cover::Loading(key));
         Some(Load { id: m.id, url, key })
     }
@@ -203,7 +200,11 @@ impl<T: Terminal> Posters<T> {
                 self.covers.insert(id, Cover::Ready(key, poster));
             }
             Ok((file, ..)) => _ = fs::remove_file(file), // stale, never sent
-            Err(_) if wanted => _ = self.covers.insert(id, Cover::Failed),
+            // the connection may be back in a minute
+            Err(_) if wanted => {
+                let until = Instant::now() + Duration::from_secs(60);
+                self.covers.insert(id, Cover::Failed(until));
+            }
             Err(_) => {}
         }
     }
@@ -471,6 +472,11 @@ mod tests {
         );
         p.loaded((10, ahead[0].as_ref().unwrap().key, Err("HTTP 404".into())));
         assert!(p.want(&show(10), true).is_none(), "failed: its color stays");
+        p.covers.insert(10, Cover::Failed(Instant::now()));
+        assert!(
+            p.want(&show(10), true).is_some(),
+            "and later it's tried again"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
