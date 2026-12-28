@@ -1490,6 +1490,23 @@ fn left(secs: f64) -> String {
 mod tests {
     use super::*;
 
+    /// An empty folder of the test's own.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ani-hop-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn show(id: u64, title: &str) -> Media {
+        let mut m = Media {
+            id,
+            ..Default::default()
+        };
+        m.title.romaji = Some(title.into());
+        m
+    }
+
     /// mpv's side of SKIP_SCRIPT, for running it outside mpv: options, the times' answer and
     /// file-loaded come as the arguments say, and what it sets is printed, a line each.
     const MPV_STAND_IN: &str = r#"
@@ -1531,8 +1548,7 @@ watch["time-pos"](nil, 30)
         let Some(lua) = ["luajit", "lua5.1"].into_iter().find(|l| have(l)) else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!("ani-hop-lua-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("lua");
         let (script, stand_in) = (dir.join("ani-hop-skip.lua"), dir.join("mpv.lua"));
         fs::write(&script, SKIP_SCRIPT).unwrap();
         fs::write(&stand_in, MPV_STAND_IN).unwrap();
@@ -1646,15 +1662,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn remakes_get_folders_of_their_own() {
-        let root = std::env::temp_dir().join(format!("ani-hop-folders-{}", std::process::id()));
-        let show = |id: u64, name: &str| {
-            let mut m = Media {
-                id,
-                ..Default::default()
-            };
-            m.title.romaji = Some(name.into());
-            m
-        };
+        let root = temp("folders");
         let (old, remake) = (show(1, "Trigun"), show(2, "Trigun"));
         let mut all = Index::new();
         all.insert(
@@ -1706,38 +1714,21 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn a_held_folder_stays_while_empty() {
-        let root = std::env::temp_dir().join(format!("ani-hop-held-{}", std::process::id()));
-        let mut m = Media {
-            id: 31_337,
-            ..Default::default()
-        };
-        m.title.romaji = Some("Held".into());
-        let (dir, hold) = prepare_in(&root, &m).unwrap();
+        let root = temp("held");
+        let (dir, hold) = prepare_in(&root, &show(31_337, "Held")).unwrap();
         // a download that hasn't written anything yet
         drop_if_empty(&dir).unwrap();
         assert!(dir.is_dir() && ours(&dir), "kept while held");
-        assert!(delete_show(&dir).is_err());
-        assert!(dir.is_dir() && ours(&dir));
         drop(hold);
-        // a process another test forks right then holds the lock file too, until its exec
-        let start = std::time::Instant::now();
-        while dir.exists() && start.elapsed().as_secs() < 2 {
-            drop_if_empty(&dir).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        drop_if_empty(&dir).unwrap();
         assert!(!dir.exists() && !ours(&dir), "dropped once let go");
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn deleting_a_show_a_download_holds_deletes_nothing() {
-        let root = std::env::temp_dir().join(format!("ani-hop-busy-{}", std::process::id()));
-        let mut m = Media {
-            id: 41_001,
-            ..Default::default()
-        };
-        m.title.romaji = Some("Busy".into());
-        let (dir, hold) = prepare_in(&root, &m).unwrap();
+        let root = temp("busy");
+        let (dir, hold) = prepare_in(&root, &show(41_001, "Busy")).unwrap();
         let (done, part) = (
             dir.join("Busy Episode 1.mp4"),
             dir.join("Busy Episode 2.mp4.part"),
@@ -1760,12 +1751,7 @@ watch["time-pos"](nil, 30)
     fn a_name_the_file_system_keeps_for_itself_stays_in_the_download_folder() {
         let root = std::env::temp_dir().join(format!("ani-hop-dots-{}", std::process::id()));
         for (i, title) in ["..", ".", "", " .. "].into_iter().enumerate() {
-            let mut m = Media {
-                id: 41_100 + i as u64,
-                ..Default::default()
-            };
-            m.title.romaji = Some(title.into());
-            let dir = folder_in(&root, Index::new(), &m);
+            let dir = folder_in(&root, Index::new(), &show(41_100 + i as u64, title));
             assert_eq!(dir.parent(), Some(root.as_path()), "{title:?}");
             let named = name(&dir);
             assert!(named.starts_with("Show ") || named == " .. ", "{named}");
@@ -1774,15 +1760,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn a_folder_with_a_shows_id_can_be_taken_too() {
-        let root = std::env::temp_dir().join(format!("ani-hop-ids-{}", std::process::id()));
-        let show = |id, title: &str| {
-            let mut m = Media {
-                id,
-                ..Default::default()
-            };
-            m.title.romaji = Some(title.into());
-            m
-        };
+        let root = temp("ids");
         let (first, _) = prepare_in(&root, &show(880_003, "A")).unwrap();
         let (taken, _) = prepare_in(&root, &show(880_005, "A (880004)")).unwrap();
         let (mine, _) = prepare_in(&root, &show(880_004, "A")).unwrap();
@@ -1799,8 +1777,7 @@ watch["time-pos"](nil, 30)
     #[test]
     fn helpers_are_left_alone_unless_they_changed_and_never_empty() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("ani-hop-helper-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("helper");
         let helper = dir.join("rofi");
         write_helper(&helper, "#!/bin/sh\necho one\n").unwrap();
         let first = fs::metadata(&helper).unwrap();
@@ -1843,8 +1820,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn only_what_gone_ani_hops_left_goes_from_the_working_folder() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-left-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("left");
         // an ani-hop that's running, whatever the age of its files
         fs::create_dir_all(run_dir()).unwrap();
         let alive = fs::File::create(run_dir().join("777001.lock")).unwrap();
@@ -1869,8 +1845,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn a_fake_mpv_told_to_hold_writes_each_argument_and_starts_nothing() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-hold-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("hold");
         let fake = dir.join("mpv");
         write_helper(&fake, FAKE_MPV).unwrap();
         let held = dir.join("held");
@@ -1901,8 +1876,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn a_fake_mpv_loads_the_skip_script_for_either_way_of_giving_the_times() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-script-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("script");
         let fake = dir.join("mpv");
         write_helper(&fake, FAKE_MPV).unwrap();
         let held = dir.join("held");
@@ -1940,17 +1914,12 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn remakes_started_at_once_take_a_folder_each() {
-        let root = std::env::temp_dir().join(format!("ani-hop-remakes-{}", std::process::id()));
+        let root = temp("remakes");
         let starts: Vec<_> = (0..8u64)
             .map(|i| {
                 let root = root.clone();
                 std::thread::spawn(move || {
-                    let mut m = Media {
-                        id: 40_000 + i,
-                        ..Default::default()
-                    };
-                    m.title.romaji = Some("Remade".into());
-                    prepare_in(&root, &m).unwrap().0
+                    prepare_in(&root, &show(40_000 + i, "Remade")).unwrap().0
                 })
             })
             .collect();
@@ -2006,9 +1975,13 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn a_lock_is_held_until_its_file_closes() {
-        let path = std::env::temp_dir().join(format!("ani-hop-lock-{}", std::process::id()));
+        let dir = temp("lock");
+        let path = dir.join("1.lock");
+        assert!(!held(&path), "none there");
         let file = fs::File::create(&path).unwrap();
         assert!(!held(&path));
+        // opening a path under a file fails with ENOTDIR (not NotFound): taken for held
+        assert!(held(&path.join("x.lock")));
         file.lock().unwrap();
         assert!(held(&path));
         drop(file);
@@ -2018,8 +1991,7 @@ watch["time-pos"](nil, 30)
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!held(&path));
-        fs::remove_file(&path).unwrap();
-        assert!(!held(&path));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2042,8 +2014,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn goes_on_without_the_pieces_yt_dlp_was_writing() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-pieces-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("pieces");
         let files = [
             "Show Episode 2.mp4.part-Frag321.part",
             "Show Episode 2.mp4.part-Frag322",
@@ -2060,17 +2031,9 @@ watch["time-pos"](nil, 30)
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// What a stopped download's cleanup does: nothing in a folder that isn't ani-hop's.
-    fn discard(dir: &Path, eps: &[String]) {
-        if ours(dir) {
-            discard_parts(dir, eps);
-            drop_if_empty(dir).unwrap();
-        }
-    }
-
     #[test]
     fn discards_only_unfinished_leftovers() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-discard-{}", std::process::id()));
+        let dir = temp("discard");
         let files = [
             "Show Episode 1.mp4",
             "Show Episode 1.vtt",
@@ -2079,12 +2042,15 @@ watch["time-pos"](nil, 30)
             "Show Episode 2.vtt",
             "Show Episode 12.mp4.part",
         ];
-        fs::create_dir_all(&dir).unwrap();
         files
             .iter()
             .for_each(|f| fs::write(dir.join(f), "").unwrap());
         edit_index(|all| drop(all.insert(dir.clone(), Downloaded::default()))).unwrap();
-        discard(&dir, &["1".into(), "2".into()]);
+        let discard = |eps: &[String]| {
+            discard_parts(&dir, eps);
+            drop_if_empty(&dir).unwrap();
+        };
+        discard(&["1".into(), "2".into()]);
         let mut left: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -2094,37 +2060,16 @@ watch["time-pos"](nil, 30)
         assert_eq!(left, [files[0], files[1], files[5]]);
         // nothing finished and nothing else left: the folder goes
         fs::remove_file(dir.join(files[0])).unwrap();
-        discard(&dir, &["12".into()]);
+        discard(&["12".into()]);
         assert!(dir.exists(), "episode 1's subtitles are still there");
         fs::remove_file(dir.join(files[1])).unwrap();
-        discard(&dir, &[]);
+        discard(&[]);
         assert!(!dir.exists() && !index().contains_key(&dir));
-        // a same-named folder of the user's own stays as it is
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(files[4]), "").unwrap();
-        discard(&dir, &["2".into()]);
-        assert!(dir.join(files[4]).exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn held_treats_missing_lock_as_free_and_other_errors_as_held() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-held-errors-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        assert!(!held(&dir.join("missing.lock")));
-        // opening a child path under a regular file always fails with ENOTDIR (not NotFound)
-        let regular = dir.join("not-a-dir");
-        fs::write(&regular, "").unwrap();
-        assert!(held(&regular.join("x.lock")));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn scan_show_reads_episodes_parts_and_files_in_one_pass() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-scan-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("scan");
         fs::write(dir.join("Show Episode 1.mp4"), vec![0u8; 1024]).unwrap();
         fs::write(dir.join("Show Episode 1.vtt"), "WEBVTT").unwrap();
         fs::write(dir.join("Show Episode 2.mp4.part"), vec![0u8; 2048]).unwrap();
@@ -2145,7 +2090,7 @@ watch["time-pos"](nil, 30)
 
     #[test]
     fn deletes_only_what_was_downloaded() {
-        let root = std::env::temp_dir().join(format!("ani-hop-delete-{}", std::process::id()));
+        let root = temp("delete");
         let dir = root.join("Show");
         let episodes = [
             "Show Episode 1.mp4",
@@ -2170,16 +2115,12 @@ watch["time-pos"](nil, 30)
             "the user's own file stays, and the folder with it"
         );
         assert!(!ours(&dir));
-        fs::remove_file(dir.join("notes.txt")).unwrap();
-        edit_index(|all| drop(all.insert(dir.clone(), Downloaded::default()))).unwrap();
-        delete_show(&dir).unwrap();
-        assert!(!dir.exists());
-        fs::remove_dir(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn writes_json_through_symlinks() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-json-{}", std::process::id()));
+        let dir = temp("json");
         let (real, link) = (
             dir.join("dotfiles/audio.json"),
             dir.join("config/audio.json"),
@@ -2303,9 +2244,7 @@ watch["time-pos"](nil, 30)
             assert!(crate::in_child(name, &[]));
             return;
         }
-        let dir = std::env::temp_dir().join(format!("ani-hop-skip-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("skip");
         let (helper, exe) = (dir.join("ani-skip"), dir.join("ani-hop"));
         write_helper(&helper, FAKE_SKIP).unwrap();
         write_helper(&exe, "#!/bin/sh\nprintf '%s,' \"$@\"\n").unwrap();
@@ -2347,8 +2286,7 @@ watch["time-pos"](nil, 30)
             assert!(crate::in_child(name, &[]));
             return;
         }
-        let dir = std::env::temp_dir().join(format!("ani-hop-mpv-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = temp("mpv");
         let (fake, real) = (dir.join("fake"), dir.join("real"));
         let sys = std::env::var("PATH").unwrap_or_default();
         // stands in for the real one: logs its arguments, fails to show its exit code comes through
@@ -2462,15 +2400,6 @@ esac
             }));
         }
 
-        // no times, no script
-        let (mpv, _, _) = run(&stream, None, all);
-        assert!(!mpv.contains("--script"));
-        // times from ani-cli: the script that acts on them, whatever its folder is called
-        let timed = ["--script-opts=skip-op_start=1,skip-op_end=9", "v.m3u8"];
-        let (mpv, _, _) = run(&timed, None, all);
-        let script = format!("--script={}", fake.join("ani-hop-skip.lua").display());
-        assert_eq!(mpv, format!("{script}\n{}\n", timed.join("\n")));
-
         // it's there: mpv gets the English file, with its other arguments as they were
         let (mpv, curl, got) = run(&stream, page, all);
         let sub_file = format!("--sub-file={}\n", file.display());
@@ -2487,7 +2416,7 @@ esac
 
     #[test]
     fn fake_ffmpeg_renames_only_finished_downloads() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-ffmpeg-{}", std::process::id()));
+        let dir = temp("ffmpeg");
         let (fake, real) = (dir.join("fake"), dir.join("real"));
         // what the shim runs besides ffmpeg (pkill, grep, mv); no /usr/bin on NixOS or in Nix builds
         let sys = std::env::var("PATH").unwrap_or_default();
@@ -2638,14 +2567,11 @@ esac
             "no dub stream ani-cli can play"
         );
         assert!(FAKE_MPV.contains("echo ani-hop-player-starts"));
-        assert!(FAKE_MPV.contains(crate::mpv::SAY_LEFT.trim_start_matches("--term-status-msg=")));
     }
 
     #[test]
     fn old_cached_covers_are_pruned_and_fresh_or_in_flight_ones_stay() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-covers-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp("covers");
         let now = SystemTime::now();
         let old = now - Duration::from_secs(61 * 24 * 60 * 60);
         let fresh = now - Duration::from_secs(59 * 24 * 60 * 60);

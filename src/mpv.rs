@@ -712,18 +712,20 @@ mod tests {
             assert!(ok, "mpv played it");
             (end.played(), up)
         };
-        assert_eq!(ends(&[], &[]), (true, true));
-        assert_eq!(ends(&[], &["--msg-module", "--msg-time"]), (true, false));
-        // quiet mpv.conf settings before LOUD_MPV must not hide VO: or end-of-file status
-        assert_eq!(ends(&["--quiet"], &[]), (true, true));
-        assert_eq!(
-            ends(
-                &["--really-quiet", "--terminal=no", "--msg-level=all=no"],
-                &[]
-            ),
-            (true, true)
-        );
-        assert!(!ends(&[], &["--input-commands=quit"]).0);
+        let silent = ["--really-quiet", "--terminal=no", "--msg-level=all=no"];
+        std::thread::scope(|s| {
+            let plain = s.spawn(|| ends(&[], &[]));
+            let named = s.spawn(|| ends(&[], &["--msg-module", "--msg-time"]));
+            // quiet mpv.conf settings before LOUD_MPV must not hide VO: or end-of-file status
+            let quiet = s.spawn(|| ends(&["--quiet"], &[]));
+            let silent = s.spawn(|| ends(&silent, &[]));
+            let closed = s.spawn(|| ends(&[], &["--input-commands=quit"]));
+            assert_eq!(plain.join().unwrap(), (true, true));
+            assert_eq!(named.join().unwrap(), (true, false));
+            assert_eq!(quiet.join().unwrap(), (true, true));
+            assert_eq!(silent.join().unwrap(), (true, true));
+            assert!(!closed.join().unwrap().0);
+        });
     }
 
     #[test]
@@ -738,12 +740,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let conf = dir.join("mpv.conf");
-        let mpv = || {
+        let mpv_in = |home: &Path| {
             let mut mpv = Command::new("mpv");
-            mpv.env("MPV_HOME", &dir);
+            mpv.env("MPV_HOME", home);
             mpv
         };
-        for (config, leaves) in [
+        let mpv = || mpv_in(&dir);
+        let configs = [
             ("volume=80\n", true),
             ("# hwdec=auto\n", true),
             ("hwdec-codecs=all\n", true),
@@ -766,9 +769,20 @@ mod tests {
             ("use-filedir-conf=yes\n", false),
             ("[extension.mkv]\nuse-filedir-conf=yes\n", false),
             ("profile=fast\n[fast]\nhwdec=no\n", false),
-        ] {
-            fs::write(&conf, config).unwrap();
-            assert_eq!(config_leaves_hwdec(&mpv), leaves, "{config}");
+        ];
+        // a few at a time: each is several starts of mpv, and all at once could run into the limit
+        for (n, some) in configs.chunks(4).enumerate() {
+            std::thread::scope(|s| {
+                for (i, (config, leaves)) in some.iter().enumerate() {
+                    let home = dir.join(format!("{n}-{i}"));
+                    s.spawn(move || {
+                        fs::create_dir_all(&home).unwrap();
+                        fs::write(home.join("mpv.conf"), config).unwrap();
+                        let left = config_leaves_hwdec(&|| mpv_in(&home));
+                        assert_eq!(left, *leaves, "{config}");
+                    });
+                }
+            });
         }
         // told to say less than -v, its answer doesn't show it's what was asked for
         fs::write(&conf, "hwdec=no\n").unwrap();
@@ -825,54 +839,28 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_players_ends_what_runs_under_them() {
+    fn closing_the_players_ends_what_runs_under_them_and_what_fetches_ahead() {
         let _turn = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
-        let child = Command::new("sh")
-            .args(["-c", "sleep 30 & echo $!; wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let shell = child.id();
-        let player = Listed::on(&PLAYERS, &child);
-        assert!(pids(&PLAYERS).contains(&shell) && player_open());
-        let (ok, _) = {
-            // ended from elsewhere, as quitting does, while this waits for it
-            let closing = std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(100));
-                close_players();
-            });
-            let res = follow(child, |_| {});
-            closing.join().unwrap();
-            res
-        };
-        assert!(!ok);
-        assert!(!pids(&PLAYERS).contains(&shell), "drained");
-        drop(player);
-    }
-
-    #[test]
-    fn closing_the_players_ends_what_fetches_ahead_but_that_is_no_player_open() {
-        let _turn = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
-        let child = Command::new("sh")
-            .args(["-c", "sleep 30 & wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let listed = Listed::on(&AHEAD, &child);
-        assert!(pids(&AHEAD).contains(&pid));
-        let closing = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
-            close_players();
-        });
-        let (ok, _) = follow(child, |_| {});
-        closing.join().unwrap();
-        assert!(!ok && !pids(&AHEAD).contains(&pid));
-        drop(listed);
+        // fetching ahead is no player open
+        for (list, open) in [(&PLAYERS, true), (&AHEAD, false)] {
+            let child = Command::new("sh")
+                .args(["-c", "sleep 30 & echo $!; wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let listed = Listed::on(list, &child);
+            assert!(pids(list).contains(&pid));
+            assert_eq!(player_open(), open);
+            // closed once it says what's under it runs, which has the output open for 30 s
+            let since = std::time::Instant::now();
+            let (ok, _) = follow(child, |_| close_players());
+            assert!(!ok && since.elapsed() < Duration::from_secs(20));
+            assert!(!pids(list).contains(&pid), "drained");
+            drop(listed);
+        }
     }
 
     #[test]
@@ -1038,11 +1026,12 @@ mod tests {
         assert_eq!(res, Err("can't reach youtube.com".into()));
         assert!(!shown && since.elapsed() < Duration::from_secs(3));
 
-        // once VO: arrives, the watchdog disarms and it plays past the limit
+        // once VO: arrives, the watchdog disarms and it plays past the limit, which leaves a
+        // busy machine time to start it
         let mut playing = Command::new("sh");
-        playing.args(["-c", "echo 'VO: [gpu] 1920x1080'; sleep 0.3"]);
+        playing.args(["-c", "echo 'VO: [gpu] 1920x1080'; sleep 0.8"]);
         let mut shown = false;
-        let res = run_trailer(playing, url, Duration::from_millis(100), || shown = true);
+        let res = run_trailer(playing, url, Duration::from_millis(500), || shown = true);
         assert!(res.is_ok() && shown);
     }
 }

@@ -585,7 +585,7 @@ mod tests {
             season: Some(1),
             rating: Some(86),
         };
-        let told = |ep, unwatched_ratings| {
+        let told = |ep, info: &EpInfo, unwatched_ratings| {
             let p = page(&Shown {
                 show: &show,
                 ep: Some(ep),
@@ -593,18 +593,18 @@ mod tests {
                 entries: &entries,
                 source: None,
                 on_disk: 0,
-                info: Some(&info),
+                info: Some(info),
                 unwatched_ratings,
                 next: false,
             });
             let head: Vec<String> = p.head.iter().map(Line::to_string).collect();
             (head, p.about)
         };
-        let (head, about) = told("1", false);
+        let (head, about) = told("1", &info, false);
         assert!(head.contains(&"Episode 1 · The Green Seat".into()));
         assert!(head.contains(&"aired 23 Oct 2005\u{a0}· ★\u{a0}8.6\u{a0}AniDB".into()));
         assert_eq!(about, "A boy's drawings come alive.");
-        let (head, about) = told("2", false);
+        let (head, about) = told("2", &info, false);
         assert!(
             head.contains(&"Episode 2".into()) && about.is_empty(),
             "nothing spoils"
@@ -614,7 +614,7 @@ mod tests {
             "its date doesn't spoil, and its rating stays hidden"
         );
         // with unwatched ratings on, only the rating shows; title and summary still don't spoil
-        let (head, about) = told("2", true);
+        let (head, about) = told("2", &info, true);
         assert!(head.contains(&"Episode 2".into()) && about.is_empty());
         assert!(head.contains(&"aired 23 Oct 2005\u{a0}· ★\u{a0}8.6\u{a0}AniDB".into()));
         // rating alone still shows when an episode has no air date
@@ -623,18 +623,7 @@ mod tests {
             rating: Some(92),
             ..info.clone()
         };
-        let p = page(&Shown {
-            show: &show,
-            ep: Some("1"),
-            progress: entries.progress(&show, &[]),
-            entries: &entries,
-            source: None,
-            on_disk: 0,
-            info: Some(&no_date),
-            unwatched_ratings: false,
-            next: false,
-        });
-        let head: Vec<String> = p.head.iter().map(Line::to_string).collect();
+        let (head, _) = told("1", &no_date, false);
         assert!(head.contains(&"★\u{a0}9.2\u{a0}AniDB".into()), "{head:?}");
     }
 

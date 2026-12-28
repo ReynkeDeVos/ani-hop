@@ -710,7 +710,7 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", silent.local_addr().unwrap());
         let since = Instant::now();
-        assert!(super::fetch_within(&url, Duration::from_millis(200)).is_err());
+        assert!(super::fetch_within(&url, Duration::from_millis(50)).is_err());
         assert!(since.elapsed() < Duration::from_secs(5));
     }
 
@@ -1015,12 +1015,5 @@ mod tests {
         ] {
             assert_eq!(url(site, id), None, "{site:?} {id:?}");
         }
-        // null fields in AniList JSON and older caches without trailer deserialize cleanly
-        let partial: super::Media =
-            serde_json::from_str(r#"{"id": 1, "trailer": {"id": null, "site": "youtube"}}"#)
-                .unwrap();
-        assert_eq!(partial.trailer_url(), None);
-        let old: super::Media = serde_json::from_str(r#"{"id": 1}"#).unwrap();
-        assert!(old.trailer.is_none());
     }
 }

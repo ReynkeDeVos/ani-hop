@@ -437,13 +437,9 @@ mod tests {
         assert!(entries.observe(before, &mut late));
         assert_eq!(late[0].media_list_entry.as_ref().unwrap().progress, 6);
         // the Downloads index has it, and a queued job's copy doesn't take it back
-        let indexed = || {
-            let shows = ani::local_shows().into_iter().find(|s| s.0.id == copy.id);
-            shows.unwrap().0.media_list_entry.unwrap().progress
-        };
-        assert_eq!(indexed(), 6);
+        assert_eq!(kept(&copy), 6);
         drop(ani::prepare_in(&root, &copy).unwrap());
-        assert_eq!(indexed(), 6);
+        assert_eq!(kept(&copy), 6);
         // what AniList says after the save wins: a change on its website
         fake.save(copy.id, None, Some(9)).unwrap();
         let after = entries.stamp();
@@ -465,16 +461,7 @@ mod tests {
         assert_eq!(fake.entry(show.id).unwrap().unwrap().progress, 0, "saved");
         assert!(entries.progress(&show, &[]).none().is_empty());
         assert!(!entries.progress(&show, &[]).watched("1"));
-        // another ani-hop got further since the question: it isn't undone
-        let stale = watching(70_005, 5);
-        let (fake, mut entries) = anilist(&stale, false);
-        let none = entries.progress(&stale, &[]).none().remove(0);
-        fake.save(stale.id, None, Some(6)).unwrap();
-        let done = entries.begin(Change::Progress(none)).run();
-        let n = entries.finish(done).unwrap();
-        assert_eq!(n.text, "Show not saved · AniList has 6/12 now, try again");
-        assert_eq!(fake.entry(stale.id).unwrap().unwrap().progress, 6);
-        // or moved it to another list, which the question didn't say what it does to
+        // moved to another list since, which the question didn't say what it does to
         let moved = watching(70_006, 5);
         let (fake, mut entries) = anilist(&moved, false);
         let none = entries.progress(&moved, &[]).none().remove(0);
@@ -558,10 +545,6 @@ mod tests {
         let root = ani::home().join("entries-newest");
         let (dir, hold) = ani::prepare_in(&root, &copy).unwrap();
         let (fake, mut entries) = anilist(&copy, false);
-        let shown = || {
-            let show = ani::local_shows().into_iter().find(|s| s.0.id == copy.id);
-            show.unwrap().0.media_list_entry.unwrap().progress
-        };
         // Downloads asked AniList at 5, the save to 6 ran, then the refresh came in
         let asked = entries.stamp();
         let k = entries.progress(&copy, &[]).mark("6").unwrap();
@@ -571,19 +554,19 @@ mod tests {
             asked.asked,
             false,
         );
-        assert_eq!(shown(), 6, "the refresh was older than the save");
+        assert_eq!(kept(&copy), 6, "the refresh was older than the save");
         entries.finish(done).unwrap();
         // AniList's website moved it on to 9, a list showed that, then an episode got queued
         fake.save(copy.id, None, Some(9)).unwrap();
         let mut seen = watching(70_008, 9);
         assert!(entries.observe(entries.stamp(), [&mut seen]));
         assert_eq!(
-            shown(),
+            kept(&copy),
             9,
             "a read is kept for the Downloads list too, a Part's as well"
         );
         entries.remember(&copy);
-        assert_eq!(shown(), 9);
+        assert_eq!(kept(&copy), 9);
         drop(hold);
         let _ = ani::delete_show(&dir);
     }

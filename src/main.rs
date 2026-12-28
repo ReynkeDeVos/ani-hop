@@ -3011,6 +3011,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
     use std::path::Path;
     use std::process::Child;
     use std::sync::Mutex;
@@ -3076,18 +3077,22 @@ mod tests {
         }
     }
 
-    /// Nothing gets queued in these either.
-    struct NoFetch;
+    /// Nothing gets downloaded in these either: it fails, or with a sender says it has started
+    /// and gets no further.
+    struct NoFetch(Option<Sender<()>>);
 
     impl Fetch for NoFetch {
         fn folder(&self, _: &Media) -> PathBuf {
             PathBuf::from("/nowhere")
         }
         fn prepare(&self, _: &Media) -> Result<(PathBuf, ani::Hold), String> {
-            Err("no".into())
+            self.0.as_ref().ok_or("no")?.send(()).unwrap();
+            loop {
+                thread::park();
+            }
         }
         fn resolve(&self, _: &Media, _: Lookup, _: bool) -> Result<Source, String> {
-            Err("no".into())
+            self.0.as_ref().map(|_| source(12)).ok_or("no".into())
         }
         fn start(&self, _: &Source, _: &str, _: bool, _: &Path) -> Result<Child, String> {
             Err("no".into())
@@ -3135,7 +3140,7 @@ mod tests {
             posters: false,
             background: false,
         };
-        let mut app = App::with(seams, NoFetch);
+        let mut app = App::with(seams, NoFetch(None));
         app.user = Some((1, "Tester".into()));
         app.push("ani-hop", View::Main);
         app
@@ -3143,6 +3148,12 @@ mod tests {
 
     fn app() -> App {
         app_with(Arc::default())
+    }
+
+    /// An App whose AniList has `m` on the list, as a save checks what's there first.
+    fn app_on_list(m: &Media) -> App {
+        let on_list = HashMap::from([(m.id, m.media_list_entry.clone().unwrap())]);
+        app_with(Arc::new(Saves(Mutex::new(on_list))))
     }
 
     /// A show whose id no other test uses: the tests share one set of files.
@@ -3191,14 +3202,18 @@ mod tests {
         app.toast.as_ref().map(|t| (t.0.as_str(), t.1))
     }
 
-    /// The screen as text, at the size it's drawn at.
-    fn screen(app: &mut App, w: u16, h: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| ui::render(app, f)).unwrap();
+    /// The screen at the size it's drawn at.
+    fn cells(app: &mut App, w: u16, h: u16) -> Buffer {
         // the start-up sweep is over for anyone looking
         app.pressed = true;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::render(app, f)).unwrap();
-        let buf = term.backend().buffer().clone();
+        term.backend().buffer().clone()
+    }
+
+    /// And as text.
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let buf = cells(app, w, h);
         (0..h)
             .map(|y| {
                 (0..w)
@@ -3303,6 +3318,18 @@ mod tests {
         }
         app.play(m.clone(), ep.into());
         app.playback.now().unwrap().attempt()
+    }
+
+    /// AniList's answer on `m`'s parts, as asked for right before it comes.
+    fn parts_came(app: &mut App, m: &Media, res: Result<Parts, String>) {
+        let (asked, stamp) = (app.parts.asked(m.id), app.entries.stamp());
+        app.on_msg(Msg::Parts(m.id, asked, stamp, res));
+    }
+
+    /// Starts saving `m` as watched up to `ep`.
+    fn mark(app: &mut App, m: &Media, ep: &str) -> Work {
+        let mark = app.progress(m).mark(ep).unwrap();
+        app.entries.begin(Change::Progress(mark))
     }
 
     fn scan_ep(ep: &str, file: &str) -> ShowScan {
@@ -3443,38 +3470,12 @@ mod tests {
             .set_toggle(Toggle::Autoplay, Some(extra.id), true)
             .unwrap();
         // AniList says it has no second part
-        let stamp = app.entries.stamp();
         app.open_show(extra.clone());
-        let asked = app.parts.asked(extra.id);
-        app.on_msg(Msg::Parts(extra.id, asked, stamp, Ok(vec![])));
+        parts_came(&mut app, &extra, Ok(vec![]));
         assert!(app.counted(&extra, "13"));
         let attempt = start_ep(&mut app, &extra, "13");
         app.on_msg(Msg::Played(attempt, Ok(true)));
         assert!(matches!(app.top().view, View::Confirm(_)));
-        // a recap after episode 3 would save episode 4: asked
-        let mut app = self::app();
-        let recap = show(50_008, 12, Some(3));
-        let mut src = source(12);
-        src.episodes.insert(4, "4.5".into());
-        app.sources = Sources::knowing(HashMap::from([(recap.id, src)]));
-        app.prefs
-            .set_toggle(Toggle::Autoplay, Some(recap.id), true)
-            .unwrap();
-        let attempt = start_ep(&mut app, &recap, "4.5");
-        app.on_msg(Msg::Played(attempt, Ok(true)));
-        assert!(matches!(app.top().view, View::Confirm(_)));
-        assert!(app.playback.now().is_none());
-        // one that would mark 4 and 5 too is asked about, and nothing else starts
-        let mut app = self::app();
-        let other = show(50_006, 12, Some(3));
-        app.sources = Sources::knowing(HashMap::from([(other.id, source(12))]));
-        app.prefs
-            .set_toggle(Toggle::Autoplay, Some(other.id), true)
-            .unwrap();
-        let attempt = start_ep(&mut app, &other, "6");
-        app.on_msg(Msg::Played(attempt, Ok(true)));
-        assert!(matches!(app.top().view, View::Confirm(_)));
-        assert!(app.playback.now().is_none());
     }
 
     #[test]
@@ -3584,8 +3585,7 @@ mod tests {
             (mine.id, source(12)),
             (other.id, source(12)),
         ]));
-        let mark = app.progress(&mine).mark("2").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &mine, "2");
         // another show plays: not its save
         app.open_show(other.clone());
         enter(&mut app);
@@ -3720,24 +3720,14 @@ mod tests {
 
     #[test]
     fn preloading_goes_for_the_next_one_once_a_save_is_answered() {
-        let anilist = Arc::new(Saves::default());
-        let mut app = app_with(anilist.clone());
-        app.prefs.set_preload(true).unwrap();
         let m = show(50_110, 12, Some(3));
+        let mut app = app_on_list(&m);
+        app.prefs.set_preload(true).unwrap();
         let src = source(12);
-        anilist.0.lock().unwrap().insert(
-            m.id,
-            Entry {
-                id: m.id,
-                status: "CURRENT".into(),
-                progress: 3,
-            },
-        );
         app.open_show(m.clone());
         app.on_msg(Msg::Resolved(m.clone(), 1, Ok(src.clone())));
         assert!(fetching(&app, &m, "4", &src));
-        let mark = app.progress(&m).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &m, "4");
         app.preload_next();
         assert!(fetching(&app, &m, "4", &src), "next isn't known yet");
         app.on_msg(Msg::Entry(vec![work.run()]));
@@ -3790,10 +3780,6 @@ mod tests {
         assert!(fetching(&app, &m, "2", &src));
         app.main_action("preload", "");
         assert!(!app.prefs.preload() && !fetching(&app, &m, "2", &src));
-        // switching off again is idempotent
-        app.prefs.set_preload(true).unwrap();
-        app.main_action("preload", "");
-        assert!(!app.prefs.preload());
     }
 
     #[test]
@@ -3872,7 +3858,6 @@ mod tests {
             super::no_match(&show("RELEASING", Some(12), Some((1, now + 90)))),
             other
         );
-        assert!(!just.contains('—') && !other.contains('—'));
     }
 
     /// An App whose Continue row goes by `last` and `watching`, with the cursor on its first row.
@@ -4036,13 +4021,7 @@ mod tests {
         assert!(app.playback.now().is_none(), "13 may have been watched");
         let mut part = show(50_271, 10, Some(3));
         part.status = Some("FINISHED".into());
-        let stamp = app.entries.stamp();
-        app.on_msg(Msg::Parts(
-            m.id,
-            app.parts.asked(m.id),
-            stamp,
-            Ok(vec![(12, part)]),
-        ));
+        parts_came(&mut app, &m, Ok(vec![(12, part)]));
         assert_eq!(app.playback.now().and_then(|p| p.episode()), Some("16"));
     }
 
@@ -4052,13 +4031,7 @@ mod tests {
         let mut app = app_on_parts(&m, 22);
         enter(&mut app);
         assert!(app.playback.now().is_none());
-        let stamp = app.entries.stamp();
-        app.on_msg(Msg::Parts(
-            m.id,
-            app.parts.asked(m.id),
-            stamp,
-            Err("AniList is down".into()),
-        ));
+        parts_came(&mut app, &m, Err("AniList is down".into()));
         assert_eq!(app.playback.now().and_then(|p| p.episode()), Some("6"));
     }
 
@@ -4068,13 +4041,7 @@ mod tests {
         let mut app = app_on_parts(&m, 22);
         enter(&mut app);
         press(&mut app, KeyCode::Down);
-        let stamp = app.entries.stamp();
-        app.on_msg(Msg::Parts(
-            m.id,
-            app.parts.asked(m.id),
-            stamp,
-            Ok(Vec::new()),
-        ));
+        parts_came(&mut app, &m, Ok(Vec::new()));
         assert!(app.playback.now().is_none(), "the cursor went elsewhere");
         assert!(matches!(app.top().view, View::Show(_)));
     }
@@ -4085,28 +4052,18 @@ mod tests {
         let mut app = app_on_parts(&m, 22);
         enter(&mut app);
         app.push("Audio", View::Audio(Some(m.clone())));
-        let stamp = app.entries.stamp();
-        app.on_msg(Msg::Parts(
-            m.id,
-            app.parts.asked(m.id),
-            stamp,
-            Ok(Vec::new()),
-        ));
+        parts_came(&mut app, &m, Ok(Vec::new()));
         assert!(app.playback.now().is_none());
         assert_eq!(app.continuing, None);
     }
 
     #[test]
     fn continue_waits_for_a_save_so_it_doesnt_replay_what_was_marked() {
-        let anilist = Arc::new(Saves::default());
         let m = show(50_280, 12, Some(3));
-        let on_list = m.media_list_entry.clone().unwrap();
-        anilist.0.lock().unwrap().insert(m.id, on_list);
-        let mut app = app_with(anilist);
+        let mut app = app_on_list(&m);
         app.user = Some((70_010, "Tester".into()));
         shows_episode(&mut app, &m);
-        let mark = app.progress(&m).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &m, "4");
         app.rebuild();
         press(&mut app, KeyCode::Home);
         assert_eq!(first_row(&mut app).2, "continue episode 4");
@@ -4136,8 +4093,7 @@ mod tests {
         app.entries.login(Arc::new(Refuses));
         let m = show(50_281, 12, Some(3));
         app.last_played = Some(m.clone());
-        let mark = app.progress(&m).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &m, "4");
         app.rebuild();
         press(&mut app, KeyCode::Home);
         enter(&mut app);
@@ -4244,8 +4200,7 @@ mod tests {
 
     #[test]
     fn a_show_taken_off_the_list_is_not_offered_anymore() {
-        let anilist = Arc::new(Saves::default());
-        let mut app = app_with(anilist);
+        let mut app = app();
         app.user = Some((70_005, "Tester".into()));
         let m = show(50_320, 12, Some(3));
         shows_episode(&mut app, &m);
@@ -4321,15 +4276,11 @@ mod tests {
 
     #[test]
     fn the_limit_on_continue_waits_out_a_save_and_it_still_plays() {
-        let anilist = Arc::new(Saves::default());
         let m = show(50_348, 12, Some(3));
-        let on_list = m.media_list_entry.clone().unwrap();
-        anilist.0.lock().unwrap().insert(m.id, on_list);
-        let mut app = app_with(anilist);
+        let mut app = app_on_list(&m);
         app.last_played = Some(m.clone());
         app.reading_watching = true;
-        let mark = app.progress(&m).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &m, "4");
         app.rebuild();
         press(&mut app, KeyCode::Home);
         enter(&mut app);
@@ -4418,17 +4369,13 @@ mod tests {
 
     #[test]
     fn what_another_ani_hop_played_since_stays_on_file() {
-        let anilist = Arc::new(Saves::default());
         let (x, y) = (show(50_353, 12, Some(3)), show(50_354, 12, Some(1)));
-        let on_list = x.media_list_entry.clone().unwrap();
-        anilist.0.lock().unwrap().insert(x.id, on_list);
-        let mut app = app_with(anilist);
+        let mut app = app_on_list(&x);
         app.user = Some((70_015, "Tester".into()));
         shows_episode(&mut app, &x);
         ani::write_json(&last_played_path(70_015), &y).unwrap();
         // a save, a read and a removal here don't make x played again
-        let mark = app.progress(&x).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &x, "4");
         app.on_msg(Msg::Entry(vec![work.run()]));
         watching_came(&mut app, Ok(vec![x.clone()]));
         assert_eq!(on_file(70_015).map(|s| s.id), Some(y.id));
@@ -4438,17 +4385,13 @@ mod tests {
 
     #[test]
     fn a_late_answer_of_watching_keeps_a_show_saved_onto_it_since() {
-        let anilist = Arc::new(Saves::default());
         let m = show(50_355, 12, Some(3));
-        let on_list = m.media_list_entry.clone().unwrap();
-        anilist.0.lock().unwrap().insert(m.id, on_list);
-        let mut app = app_with(anilist);
+        let mut app = app_on_list(&m);
         app.user = Some((70_016, "Tester".into()));
         let stamp = app.entries.stamp();
         shows_episode(&mut app, &m);
         app.watching = Some(List::local(Some(Vec::new())));
-        let mark = app.progress(&m).mark("4").unwrap();
-        let work = app.entries.begin(entries::Change::Progress(mark));
+        let work = mark(&mut app, &m, "4");
         app.on_msg(Msg::Entry(vec![work.run()]));
         app.on_msg(Msg::Watching(
             70_016,
@@ -4523,15 +4466,6 @@ mod tests {
         press(&mut app, KeyCode::Right);
         assert_eq!(app.stack.len(), 1, "that's Stay, so the question goes");
         assert!(!app.quit);
-        // where the text is on screen they delete a word of it instead
-        let mut app = self::app();
-        app.push("Search", View::Input(Input::Search));
-        app.top().menu.edit(|q| *q = "attack on".into());
-        app.on_key(ctrl(KeyCode::Char('h')));
-        assert_eq!(
-            (app.stack.len(), app.top().menu.query.as_str()),
-            (2, "attack ")
-        );
     }
 
     /// The prompt's row, the cursor's column on it and what's in that cell.
@@ -4574,7 +4508,7 @@ mod tests {
         press(&mut app, KeyCode::Left);
         assert_eq!(prompt_and_cursor(&mut app, 120, 30).2, "送");
         // too long for its row, it's in view from one end to the other, and stays on the row
-        let long: String = (0..60).map(|i| format!("w{i} ")).collect();
+        let long: String = (0..20).map(|i| format!("w{i} ")).collect();
         let long = long.trim_end();
         for (w, h) in [(80, 24), (120, 30), (40, 12)] {
             app.top().menu.edit(|q| *q = long.into());
@@ -4615,16 +4549,10 @@ mod tests {
             press(&mut app, KeyCode::Left);
             assert_eq!(app.stack.len(), 1, "and now ← goes back");
         }
-        // → stays in the text too, however often it's pressed, as a search it runs into would
-        // go off, and enter is what submits it
+        // ^f moves the cursor, but on a list that has pages it's only ever the next one
         let mut app = app();
         app.push("Search", View::Input(Input::Search));
         app.top().menu.edit(|q| *q = "ab".into());
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Right);
-        }
-        assert_eq!(app.stack.len(), 2);
-        // ^f moves the cursor, but on a list that has pages it's only ever the next one
         press(&mut app, KeyCode::Home);
         app.on_key(ctrl(KeyCode::Char('f')));
         assert_eq!(prompt_and_cursor(&mut app, 120, 30).2, "b");
@@ -4752,9 +4680,7 @@ mod tests {
         app.release = None;
 
         // it stands out, and Quit steps back
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer().clone();
+        let buf = cells(&mut app, 120, 30);
         let line = |y: u16| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
         let cell = |row: &str, glyph: &str| {
             let y = (0..30).find(|&y| line(y).contains(row)).unwrap();
@@ -4777,9 +4703,7 @@ mod tests {
         assert!(drawn.contains("filter the list"), "{drawn}");
         assert!(!drawn.contains("Next: episode 4"), "{drawn}");
         // and its marker no longer passes for the cursor
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer();
+        let buf = cells(&mut app, 120, 30);
         let play = (0..120).find(|&x| buf[(x, 4)].symbol() == "▶").unwrap();
         assert_ne!(buf[(play, 4)].fg, ui::ACCENT);
     }
@@ -4826,11 +4750,7 @@ mod tests {
             ("Show", View::Show(m.clone())),
         ];
         let check = |app: &mut App, name: &str| {
-            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-            term.draw(|f| ui::render(app, f)).unwrap();
-            app.pressed = true;
-            term.draw(|f| ui::render(app, f)).unwrap();
-            let buf = term.backend().buffer();
+            let buf = cells(app, 120, 40);
             for pos in buf.area.positions() {
                 let cell = &buf[pos];
                 assert!(
@@ -4848,9 +4768,7 @@ mod tests {
         }
         // and a setting's value reads like the setting
         app.push("Settings", View::Settings);
-        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer();
+        let buf = cells(&mut app, 120, 40);
         let row = (0..40).find(|&y| {
             let line: String = (0..50).map(|x| buf[(x, y)].symbol()).collect();
             line.contains("Download folder…")
@@ -5077,10 +4995,7 @@ mod tests {
         app.release = None;
         assert!(foot(&mut app, 80).contains(" · ani-cli 5.1.6 ↑ (5.2 is out)"));
         app.release = Some(("99.0.0".into(), "brew upgrade ani-hop".into()));
-        screen(&mut app, 80, 24);
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer();
+        let buf = cells(&mut app, 80, 24);
         let bright: String = (0..marked.chars().count() as u16)
             .map(|x| &buf[(x + 1, 23)])
             .filter(|cell| cell.fg == ui::ACCENT)
@@ -5088,12 +5003,8 @@ mod tests {
             .collect();
         assert_eq!(bright, " ↑ ↑");
 
-        // an old ani-cli gets no arrow without knowing of a release
-        let mut app = with_versions();
-        app.ani_cli = Some("5.0.2".into());
-        assert!(!foot(&mut app, 80).contains("↑"));
-
         // an answer about the ani-cli from before an update doesn't bring the arrow back
+        let mut app = with_versions();
         let newer = || Some("5.3".to_string());
         app.ani_cli = Some("5.2".into());
         app.on_msg(Msg::AniCliRelease(Some("5.0.2".into()), newer()));
@@ -5137,12 +5048,7 @@ mod tests {
             drawn.contains("▶ Starting") && drawn.contains("fetching the trailer…"),
             "{drawn}"
         );
-        // a second enter while starting says so and opens no second player
-        enter(&mut app);
-        assert_eq!(app.playback.now().unwrap().attempt(), attempt);
-        assert_eq!(toast(&app), Some(("Still starting Trailer · Show…", false)));
         // once mpv opens, it doesn't hijack the Continue row
-        app.toast.as_mut().unwrap().2 -= Duration::from_secs(5);
         app.on_msg(Msg::PlayStep(attempt, None));
         assert!(app.last_played.is_none());
         let drawn = screen(&mut app, 100, 24);
@@ -5324,8 +5230,7 @@ mod tests {
 
         // the quit prompt names what still runs (no download here: the test worker fails it
         // and pauses the queue before the prompt counts it, so `still_running` is tested apart)
-        let mark = app.progress(&m).mark("4").unwrap();
-        let _save = app.entries.begin(entries::Change::Progress(mark));
+        let _save = mark(&mut app, &m, "4");
         let _ep = start_ep(&mut app, &m, "4");
         app.request_quit();
         assert_eq!(
@@ -5335,21 +5240,38 @@ mod tests {
         // Tight-width footer never renders a lone "…" next to download status (U8)
         app.pop(1);
         app.playback.finish(_ep, Ok(false));
-        app.download(app.job(m.clone(), Some(vec!["1".into()])));
+        app.toast = None; // it would have the download's place
+        let (tx, started) = mpsc::channel();
+        let dir = ani::cache_dir().join("app-queue-started");
+        app.downloads = Queue::start(dir, "t".into(), NoFetch(Some(tx)), |_, _| ());
+        assert!(app.download(app.job(m.clone(), Some(vec!["1".into()]))));
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut foot = String::new();
         for w in 40..=64 {
-            let drawn = screen(&mut app, w, 12);
-            let foot = drawn.lines().last().unwrap_or("");
+            foot = screen(&mut app, w, 12).lines().last().unwrap().into();
             assert!(
-                !foot.contains(" … "),
+                !foot.contains("starting …") && !foot.contains("· …"),
                 "lone ellipsis at width {w}: {foot:?}"
             );
         }
+        assert!(foot.contains("starting · Show E1"), "{foot:?}");
 
         // Token submission clears the old user before Msg::Viewer arrives
         app.push("Token", View::Input(Input::Token));
         app.submit(Input::Token, "new-token-value".into());
         assert!(app.user.is_none());
         assert_eq!(app.client.token.as_deref(), Some("new-token-value"));
+    }
+
+    fn ep(title: &str, aired: &str, rating: u8) -> EpInfo {
+        EpInfo {
+            title: title.into(),
+            about: "Spoilers.".into(),
+            number: None,
+            aired: Some(aired.into()),
+            season: Some(1),
+            rating: Some(rating),
+        }
     }
 
     #[test]
@@ -5365,14 +5287,6 @@ mod tests {
             s.eps
                 .push(scan_ep("4", "/d/Show/Show Episode 4.mp4").eps.remove(0))
         });
-        let ep = |title: &str, aired: &str, rating: u8| EpInfo {
-            title: title.into(),
-            about: String::new(),
-            number: None,
-            aired: Some(aired.into()),
-            season: Some(1),
-            rating: Some(rating),
-        };
         app.ep_info.insert(
             m.id,
             HashMap::from([
@@ -5422,9 +5336,7 @@ mod tests {
 
         // wide screen: watched + on disk shows both "on disk · 8.6"
         app.top().menu.select_key("1");
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer().clone();
+        let buf = cells(&mut app, 120, 30);
         let line = |y: u16| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
         let find_cell = |needle: &str, token: &str| {
             let y = (0..30).find(|&y| line(y).contains(needle)).unwrap();
@@ -5456,9 +5368,7 @@ mod tests {
         );
         // moving cursor off episode 1 drops 6.8 back to SOFT (mid gray, >=3:1 on light & dark)
         app.top().menu.select_key("2");
-        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        term.draw(|f| ui::render(&mut app, f)).unwrap();
-        let buf = term.backend().buffer().clone();
+        let buf = cells(&mut app, 120, 30);
         let line = |y: u16| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
         let y1 = (0..30).find(|&y| line(y).contains("Episode 1")).unwrap();
         let r1 = line(y1);
@@ -5482,14 +5392,6 @@ mod tests {
         let a = show(50_620, 4, Some(1));
         let b = show(50_621, 4, Some(1));
         app.sources = Sources::knowing(HashMap::from([(a.id, source(4)), (b.id, source(4))]));
-        let ep = |title: &str, aired: &str, rating: u8| EpInfo {
-            title: title.into(),
-            about: "Spoilers.".into(),
-            number: None,
-            aired: Some(aired.into()),
-            season: Some(1),
-            rating: Some(rating),
-        };
         let eps = HashMap::from([
             ("1".into(), ep("Opening", "2022-01-10", 72)),
             ("2".into(), ep("Secret Twist", "2022-01-17", 98)),

@@ -156,11 +156,6 @@ impl Prefs {
         Prefs { dir }
     }
 
-    #[cfg(test)]
-    pub fn in_dir(dir: PathBuf) -> Self {
-        Prefs { dir }
-    }
-
     /// A test's own, so parallel ones share no config files.
     #[cfg(test)]
     pub fn memory() -> Self {
@@ -321,10 +316,8 @@ mod tests {
 
     #[test]
     fn a_show_keeps_its_own_toggle_only_while_it_differs() {
-        let dir = std::env::temp_dir().join(format!("ani-hop-prefs-toggle-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
         // writing a flag on a brand-new config directory creates it instead of failing ENOENT
-        let mut p = Prefs::in_dir(dir.clone());
+        let mut p = Prefs::memory();
         assert!(!p.toggle(Toggle::Autoplay, None) && !p.toggle(Toggle::Autoplay, Some(1)));
         assert!(!p.set_toggle(Toggle::Autoplay, None, true).unwrap());
         assert!(p.toggle(Toggle::Autoplay, None));
@@ -365,16 +358,15 @@ mod tests {
         // Skip defaults to on (flag_on = false, creates `no-skip` when turned off)
         assert!(p.toggle(Toggle::Skip, None));
         p.set_toggle(Toggle::Skip, None, false).unwrap();
-        assert!(!p.toggle(Toggle::Skip, None) && dir.join("no-skip").exists());
+        assert!(!p.toggle(Toggle::Skip, None) && p.dir.join("no-skip").exists());
         // Unwatched ratings defaults to off, supports global + per-show override
         assert!(!p.toggle(Toggle::Ratings, None) && !p.toggle(Toggle::Ratings, Some(1)));
         p.set_toggle(Toggle::Ratings, Some(1), true).unwrap();
         assert!(p.toggle(Toggle::Ratings, Some(1)) && !p.toggle(Toggle::Ratings, Some(2)));
         p.set_toggle(Toggle::Ratings, None, true).unwrap();
-        assert!(dir.join("unwatched-ratings").exists());
+        assert!(p.dir.join("unwatched-ratings").exists());
         assert_eq!(p.toggle_own(Toggle::Ratings, Some(1)), None);
         assert!(p.toggle(Toggle::Ratings, Some(2)));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

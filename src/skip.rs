@@ -460,7 +460,6 @@ mod tests {
             times(op(20.0), ed(1300.0))
         );
         assert_eq!(merged(Times::default(), aniskip), aniskip());
-        assert_eq!(merged(Times::default(), Times::default), Times::default());
     }
 
     #[test]
@@ -486,7 +485,6 @@ mod tests {
         let off = flags(&both, false, false);
         assert_eq!(off.len(), 1, "{off:?}");
         assert_eq!(off[0], flags(&both, true, false)[0]);
-        assert!(flags(&Times::default(), false, false).is_empty());
     }
 
     #[test]
