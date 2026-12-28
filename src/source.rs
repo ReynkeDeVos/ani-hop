@@ -291,9 +291,16 @@ pub fn in_turn<T>(
     }
 }
 
-/// Runs ani-cli until it wants to show a menu and returns that menu as (prompt, lines).
-/// `None` means ani-cli never asked (it went on to "play" with the debug player).
-fn probe(args: &[&str]) -> Result<Option<(String, Vec<String>)>, String> {
+/// A menu ani-cli wanted to show, as (prompt, lines).
+type Asked = (String, Vec<String>);
+
+/// An entry of the search ani-cli was sent on with, from 1, and its episodes.
+type Ahead = (usize, Vec<String>);
+
+/// Runs ani-cli until it wants to show a menu and returns that menu. `None` means ani-cli never
+/// asked (it went on to "play" with the debug player). A search that finds one of `titles` (one
+/// a line) goes on to that entry's episodes, which come too if ani-cli got them.
+fn probe(args: &[&str], titles: &str) -> Result<(Option<Asked>, Option<Ahead>), String> {
     let _turn = turn();
     // only now: it may have waited for others, while its show left the screen
     if AHEAD.with_borrow(|a| a.as_ref().is_some_and(|(focus, id)| !focus.wanted(*id))) {
@@ -303,21 +310,45 @@ fn probe(args: &[&str]) -> Result<Option<(String, Vec<String>)>, String> {
     let mut cli: Command = ani::ani_cli();
     cli.args(args)
         .env("ANIHOP_MENU_OUT", &out)
+        .env("ANIHOP_PICK", titles)
         .env("ANI_CLI_PLAYER", "debug")
         // a single-episode show gets its stream fetched here, and nearly every one has a sub
         .env("ANI_CLI_MODE", "sub")
         .env("ANI_CLI_HIST_DIR", ani::probe_dir());
     // whatever waits in line behind this mustn't wait for good
-    let res = ani::output_within(&mut cli, ani::ANI_CLI_LIMIT).ok_or(ani::NO_ANSWER)?;
-    match fs::read_to_string(&out) {
-        Ok(text) => {
-            let _ = fs::remove_file(&out);
-            let mut lines = text.lines().map(str::to_string);
-            let prompt = lines.next().unwrap_or_default();
-            Ok(Some((prompt, lines.filter(|l| !l.is_empty()).collect())))
-        }
-        Err(_) if res.status.success() => Ok(None),
-        Err(_) => Err(ani::last_error(&res.stderr)),
+    let res = ani::output_within(&mut cli, ani::ANI_CLI_LIMIT);
+    let take = |kind: &str| {
+        let path = PathBuf::from(format!("{}{kind}", out.display()));
+        let text = fs::read(&path).ok();
+        let _ = fs::remove_file(&path);
+        // a broken letter in one title mustn't lose the search: what's left are the episodes of
+        // the entry picked, which would pass for a single hit's
+        text.map(|t| String::from_utf8_lossy(&t).into_owned())
+    };
+    let menu = |text: String| -> Asked {
+        let mut lines = text.lines().map(str::to_string);
+        let prompt = lines.next().unwrap_or_default();
+        (prompt, lines.filter(|l| !l.is_empty()).collect())
+    };
+    let asked = take("").map(menu);
+    let picked = take(".picked").map(menu).and_then(|(prompt, mut lines)| {
+        let i = lines.pop()?.parse().ok()?;
+        Some(((prompt, lines), i))
+    });
+    if let Some((search, i)) = picked {
+        // it doesn't ask for a single episode either. If it failed there, or was stopped for
+        // taking too long, maybe in the middle of the menu, the search still counts, and asking
+        // for the episodes again says why
+        let episodes = res.and_then(|r| match asked {
+            Some((_, eps)) => (!eps.is_empty()).then_some(eps),
+            None => r.status.success().then(|| vec!["1".into()]),
+        });
+        return Ok((Some(search), episodes.map(|eps| (i, eps))));
+    }
+    let res = res.ok_or(ani::NO_ANSWER)?;
+    match asked {
+        None if !res.status.success() => Err(ani::last_error(&res.stderr)),
+        asked => Ok((asked, None)),
     }
 }
 
@@ -327,16 +358,22 @@ type Hits = (Vec<String>, Option<Vec<String>>);
 /// Provider titles in ani-cli's order (index = position + 1). If there is just one hit,
 /// ani-cli skips the menu, so we get its episodes instead and not its title.
 pub fn search(query: &str) -> Result<Hits, String> {
+    search_ahead(query, "").map(|(hits, _)| hits)
+}
+
+/// `search`, and in the same run the episodes of the first hit with one of `titles`, if any.
+fn search_ahead(query: &str, titles: &str) -> Result<(Hits, Option<Ahead>), String> {
     if ani::plain(query).trim().is_empty() {
         return Err("No results found!".into());
     }
-    match probe(&[&ani::plain(query)])? {
+    let (asked, ahead) = probe(&[&ani::plain(query)], titles)?;
+    match asked {
         Some((p, lines)) if p.starts_with("Select anime") => {
             let title = |l: String| l.split_once(' ').map(|(_, t)| t.to_string()).unwrap_or(l);
-            Ok((lines.into_iter().map(title).collect(), None))
+            Ok(((lines.into_iter().map(title).collect(), None), ahead))
         }
-        Some((_, eps)) => Ok((vec![query.to_string()], Some(eps))),
-        None => Ok((vec![query.to_string()], Some(vec!["1".into()]))),
+        Some((_, eps)) => Ok(((vec![query.to_string()], Some(eps)), None)),
+        None => Ok(((vec![query.to_string()], Some(vec!["1".into()])), None)),
     }
 }
 
@@ -430,7 +467,7 @@ fn typos_to_start(typed: &[char], title: &[char]) -> usize {
 }
 
 fn episodes(query: &str, index: usize) -> Result<Vec<String>, String> {
-    match probe(&["-S", &index.to_string(), &ani::plain(query)])? {
+    match probe(&["-S", &index.to_string(), &ani::plain(query)], "")?.0 {
         Some((_, eps)) => Ok(eps),
         None => Ok(vec!["1".into()]), // single-episode show, ani-cli doesn't ask
     }
@@ -688,6 +725,31 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
     let saved = overrides().remove(&m.id.to_string()).map(Pick::parts);
     // picked from ani-cli's own results: that very entry, unless "Change source…" chose another
     let picked = m.ani_cli.as_ref().filter(|_| saved.is_none());
+    // the entry it most likely is: its episodes come with the search, and not from another
+    // ani-cli that searches again. Of equal titles only the first can be asked for
+    let likely = matched(m);
+    let likely: Vec<&str> = match (&saved, picked) {
+        (Some((_, _, 2..)), _) | (None, Some(Source { nth: 2.., .. })) => Vec::new(),
+        (Some((_, title, _)), _) | (None, Some(Source { title, .. })) => vec![title],
+        (None, None) => likely.titles().map(String::as_str).collect(),
+    };
+    let likely: Vec<&str> = (likely.into_iter())
+        .filter(|t| !t.is_empty() && !t.contains(['\0', '\n']))
+        .collect();
+    let likely = likely.join("\n");
+    let ahead = RefCell::new(None);
+    let search = |query: &str| {
+        let (hits, eps) = search_ahead(query, &likely)?;
+        ahead.replace(eps.map(|(index, eps)| (query.to_string(), index, eps)));
+        Ok(hits)
+    };
+    let episodes = |query: &str, index| {
+        let mut ahead = ahead.borrow_mut();
+        match ahead.take_if(|(q, i, _)| q == query && *i == index) {
+            Some((_, _, eps)) => Ok(eps),
+            None => episodes(query, index),
+        }
+    };
     let mut found = None;
     if let Some(at) = picked {
         let (hits, eps) = search(&at.query)?;
@@ -1297,6 +1359,101 @@ mod tests {
         Sources::default().choose(80_003, "q", &hits, 2).unwrap();
         let saved = serde_json::to_string(&overrides()["80003"]).unwrap();
         assert_eq!(saved, r#"["q","HxH",2]"#);
+    }
+
+    #[test]
+    fn a_show_is_found_with_its_episodes_in_one_run() {
+        let hits = [
+            "Other", "ÉCLAIR", "Same", "Same", "Film", "Unaired", "1. A | B",
+        ];
+        if std::env::var_os("ANIHOP_CHILD").is_some() {
+            ani::setup().unwrap();
+            let log = ani::home().join("log");
+            // the entry found, how many episodes it lists and what ani-cli was run with
+            let find = |m: &Media| {
+                let _ = fs::remove_file(&log);
+                let found = resolve(m).map(|s| (s.index, s.nth, s.episodes.len()));
+                (found, fs::read_to_string(&log).unwrap_or_default())
+            };
+            let show = |id, title: &str, episodes| Media {
+                id,
+                title: crate::anilist::Title {
+                    romaji: Some(title.into()),
+                    english: None,
+                },
+                episodes: Some(episodes),
+                status: Some("FINISHED".into()),
+                ..Default::default()
+            };
+            let once = |found, runs: &str| (Ok(found), runs.to_string());
+            assert_eq!(find(&show(1, "other", 1)), once((1, 1, 1), "q\n"));
+            assert_eq!(find(&show(2, "1. A | B", 7)), once((7, 1, 7), "q\n"));
+            // a single episode isn't asked for
+            assert_eq!(find(&show(3, "Film", 1)), once((5, 1, 1), "q\n"));
+            // a name it also goes by is one of its titles
+            let mut nickname = show(4, "Something else", 7);
+            nickname.synonyms = vec!["1. a | b".into()];
+            assert_eq!(find(&nickname), once((7, 1, 7), "q\n"));
+            // the second of two equal titles has the show's count: one more run, not two
+            assert_eq!(find(&show(5, "Same", 4)), once((4, 2, 4), "q\n-S 4 q\n"));
+            // no title of its own among them: the closest, as before
+            let near = find(&show(6, "Film Extra", 1));
+            assert_eq!(near, once((5, 1, 1), "q\n-S 5 q\n"));
+            // what's wrong with the entry is said by asking for it
+            let (res, runs) = find(&show(7, "Unaired", 1));
+            assert_eq!(res.unwrap_err(), "Episodes not released yet!");
+            assert_eq!(runs, "q\n-S 6 q\n");
+            // picked by hand: that one, and the second of two can't be asked for at once
+            let all = hits.map(String::from);
+            save_override(8, "q", &all, 0).unwrap();
+            assert_eq!(find(&show(8, "Same", 4)), once((1, 1, 1), "q\n"));
+            save_override(9, "q", &all, 3).unwrap();
+            assert_eq!(find(&show(9, "Other", 1)), once((4, 2, 4), "q\n-S 4 q\n"));
+            // a broken letter in another title changes nothing (some systems' grep and sed give
+            // up on it, which costs a second run)
+            assert_eq!(find(&show(10, "Broken", 9)).0, Ok((9, 1, 9)));
+            // a search alone stays one
+            let _ = fs::remove_file(&log);
+            assert_eq!(search("q").unwrap(), (all.to_vec(), None));
+            assert_eq!(fs::read_to_string(&log).unwrap(), "q\n");
+            assert_eq!(ani::files_in(&ani::probe_dir()).count(), 0);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ani-hop-one-run-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        // as ani-cli asks: entry n of the search has n episodes, but Film one and Unaired none
+        let menu = (hits.iter().enumerate()).map(|(i, h)| format!("{} {h}\\n", i + 1));
+        let stub = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" | sed 's/^\(-S [0-9]*\) .*/\1 q/; s/^[^-].*/q/' >> "$HOME/log"
+[ "$1" = Broken ] && more='8 B\377d\n9 Broken\n'
+if [ "$1" = -S ]; then n=$2; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
+case $n in
+'') echo 'Invalid anime selection' >&2; exit 1 ;;
+1 | 5) exit 0 ;;
+6) echo 'Episodes not released yet!' >&2; exit 1 ;;
+esac
+seq "$n" | rofi -sort -dmenu -i -p 'Select episode: ' -multi-select
+exit 1
+"#,
+            menu.collect::<String>()
+        );
+        fs::write(dir.join("bin/ani-cli"), stub).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("bin/ani-cli"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let env = [
+            (
+                "PATH",
+                format!("{}:{path}", dir.join("bin").display()).into(),
+            ),
+            ("HOME", dir.clone().into_os_string()),
+            ("XDG_CONFIG_HOME", dir.join("config").into_os_string()),
+            ("XDG_CACHE_HOME", dir.join("cache").into_os_string()),
+        ];
+        let name = "source::tests::a_show_is_found_with_its_episodes_in_one_run";
+        assert!(crate::in_child(name, &env));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
