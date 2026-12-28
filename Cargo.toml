@@ -11,9 +11,9 @@ repository = "https://github.com/ReynkeDeVos/ani-hop"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 nucleo-matcher = "0.3.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
-serde = { version = "1.0.229", features = ["derive"] }
-ureq = { version = "3.4.2", features = ["json"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+ureq = { version = "3.6.1", features = ["json"] }
+serde_json = "1.0.157"
 
 # The profile that 'dist' will build with
 [profile.dist]

@@ -16,3 +16,18 @@ accepted = [
     "Unlicense",
     "Zlib",
 ]
+
+# These two keep all their licences and copyright notices in one file, which cargo-about can't
+# tell apart: it would print blank templates. So the whole file is listed, once, under ISC. After
+# an update of theirs, check the file and renew its sha256, or the blank templates are back.
+[aws-lc-rs.clarify]
+license = "ISC"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys.clarify]
+license = "ISC"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
