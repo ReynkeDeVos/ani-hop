@@ -440,7 +440,10 @@ impl Client {
                 num("x-ratelimit-reset"),
             );
             if let Some(secs) = backoff(status, retry, left, reset, now) {
-                *PAUSED_UNTIL.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+                // of two answers that come together, the longer pause counts
+                let until = Some(Instant::now() + Duration::from_secs(secs));
+                let mut paused = PAUSED_UNTIL.lock().unwrap();
+                *paused = until.max(*paused);
             }
             if status == 429 {
                 continue;
@@ -495,13 +498,18 @@ impl Client {
     pub fn search(&self, query: &str, page: u32) -> Result<Vec<Media>, String> {
         let mut shows = self.browse("SEARCH_MATCH", Some(query), page)?;
         let folded = folded(query);
-        if folded != query
-            && let Ok(more) = self.browse("SEARCH_MATCH", Some(&folded), page)
-        {
-            let new: Vec<Media> = (more.into_iter())
-                .filter(|m| shows.iter().all(|s| s.id != m.id))
-                .collect();
-            shows.extend(new);
+        if folded != query {
+            match self.browse("SEARCH_MATCH", Some(&folded), page) {
+                Ok(more) => {
+                    let new: Vec<Media> = (more.into_iter())
+                        .filter(|m| shows.iter().all(|s| s.id != m.id))
+                        .collect();
+                    shows.extend(new);
+                }
+                // not "nothing found": it wasn't asked for all of it
+                Err(e) if shows.is_empty() => return Err(e),
+                Err(_) => {}
+            }
         }
         Ok(shows)
     }

@@ -49,7 +49,8 @@ pub type Key = (Size, (u16, u16));
 enum Cover {
     Loading(Key),
     Ready(Key, Poster),
-    Failed,
+    /// until when it isn't tried again
+    Failed(Instant),
 }
 
 /// What the terminal is told: kitty's escape sequences, or a recording in tests.
@@ -113,6 +114,11 @@ impl Load {
     }
 }
 
+/// A cover that didn't load: tried again in a minute, as the connection may be back by then.
+fn failed() -> Cover {
+    Cover::Failed(Instant::now() + Duration::from_secs(60))
+}
+
 /// The posters of the shows on screen and just below: loading, held by the terminal, or
 /// failed (the cover's color stands in).
 pub struct Posters<T: Terminal = Tty> {
@@ -157,7 +163,7 @@ impl<T: Terminal> Posters<T> {
         let key = (self.size, self.cell);
         let fresh = match self.covers.get(&m.id) {
             Some(Cover::Loading(k) | Cover::Ready(k, _)) => *k == key,
-            Some(Cover::Failed) => true,
+            Some(Cover::Failed(until)) => Instant::now() < *until,
             None => false,
         };
         let busy = (self.covers.values())
@@ -168,7 +174,7 @@ impl<T: Terminal> Posters<T> {
         }
         // nobody would read (and delete) the pixel files; the cover color stands in
         if self.off {
-            self.covers.insert(m.id, Cover::Failed);
+            self.covers.insert(m.id, failed());
             return None;
         }
         // shortcut: the terminal keeps ~3 MB per poster; past 60 they all go and reload from
@@ -180,7 +186,7 @@ impl<T: Terminal> Posters<T> {
             self.term.delete(p.id); // resized: the old one is never drawn again
         }
         let Some(url) = m.cover_image.extra_large.clone() else {
-            self.covers.insert(m.id, Cover::Failed);
+            self.covers.insert(m.id, failed());
             return None;
         };
         self.covers.insert(m.id, Cover::Loading(key));
@@ -203,7 +209,7 @@ impl<T: Terminal> Posters<T> {
                 self.covers.insert(id, Cover::Ready(key, poster));
             }
             Ok((file, ..)) => _ = fs::remove_file(file), // stale, never sent
-            Err(_) if wanted => _ = self.covers.insert(id, Cover::Failed),
+            Err(_) if wanted => _ = self.covers.insert(id, failed()),
             Err(_) => {}
         }
     }
@@ -471,6 +477,11 @@ mod tests {
         );
         p.loaded((10, ahead[0].as_ref().unwrap().key, Err("HTTP 404".into())));
         assert!(p.want(&show(10), true).is_none(), "failed: its color stays");
+        p.covers.insert(10, Cover::Failed(Instant::now()));
+        assert!(
+            p.want(&show(10), true).is_some(),
+            "and later it's tried again"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
