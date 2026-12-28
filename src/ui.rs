@@ -1165,15 +1165,11 @@ fn leading(s: &str, mut room: usize) -> String {
 
 /// A show's cover color (`#rrggbb`), unless it's too dark to see.
 pub fn cover_color(color: Option<&str>) -> Color {
-    match color.and_then(hex) {
-        Some(Color::Rgb(r, g, b)) if r as u16 + g as u16 + b as u16 > 180 => Color::Rgb(r, g, b),
+    let hex = color.and_then(|c| u32::from_str_radix(c.strip_prefix('#')?, 16).ok());
+    match hex.map(|v| [v >> 16, v >> 8, v].map(|c| c as u8)) {
+        Some([r, g, b]) if r as u16 + g as u16 + b as u16 > 180 => Color::Rgb(r, g, b),
         _ => ACCENT,
     }
-}
-
-pub fn hex(s: &str) -> Option<Color> {
-    let v = u32::from_str_radix(s.strip_prefix('#')?, 16).ok()?;
-    Some(Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
 #[cfg(test)]

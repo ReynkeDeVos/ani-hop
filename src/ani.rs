@@ -510,7 +510,6 @@ fn system_update() -> String {
     format!("{} -Syu", aur_helper().unwrap_or("yay"))
 }
 
-/// This ani-hop's binary, symlinks resolved.
 /// Where ani-hop is, as of when it started: an update replaces the file, and asked after that,
 /// Linux says "(deleted)" while the same path holds the new one.
 pub(crate) fn exe() -> &'static Path {
@@ -1054,14 +1053,8 @@ static CLOCK: AtomicU64 = AtomicU64::new(0);
 pub fn tick() -> u64 {
     seen(&learnt());
     let now = crate::anilist::since_1970().as_millis() as u64;
-    let mut last = CLOCK.load(Ordering::SeqCst);
-    loop {
-        let next = now.max(last.saturating_add(1));
-        match CLOCK.compare_exchange_weak(last, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return next,
-            Err(now_last) => last = now_last,
-        }
-    }
+    CLOCK.fetch_max(now.saturating_sub(1), Ordering::SeqCst);
+    CLOCK.fetch_add(1, Ordering::SeqCst).saturating_add(1)
 }
 
 /// Ticks from here on come after everything kept.
@@ -1263,16 +1256,16 @@ pub fn discard_parts(dir: &Path, eps: &[String]) {
 /// Going on from one that was complete but not renamed yet gets HTTP 416, and yt-dlp's retry
 /// without a range still sends one (its Request keeps the headers it was given, in 2026.10.21),
 /// forever. Deleted before it goes on, they're fetched again whole; the finished ones stay.
-fn half_pieces(dir: &Path, ep: &str) -> Vec<PathBuf> {
+pub fn drop_half_pieces(dir: &Path, ep: &str) {
     let piece = format!(" Episode {ep}.mp4.part-Frag");
-    files_in(dir)
-        .filter(|p| {
-            // exactly yt-dlp's "….part-Frag<n>.part", nothing of anyone else's
-            let name = name(p);
-            let n = (name.rsplit_once(&piece)).and_then(|(_, n)| n.strip_suffix(".part"));
-            n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .collect()
+    for p in files_in(dir) {
+        // exactly yt-dlp's "….part-Frag<n>.part", nothing of anyone else's
+        let name = name(&p);
+        let n = (name.rsplit_once(&piece)).and_then(|(_, n)| n.strip_suffix(".part"));
+        if n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 /// What downloads of `eps` that didn't finish left in `dir`.
@@ -1324,13 +1317,6 @@ pub fn prepare_in(root: &Path, m: &Media) -> Result<(PathBuf, Hold), String> {
     })
     .map_err(|e| e.to_string())?;
     made
-}
-
-/// Deletes the pieces yt-dlp was writing when episode `ep` stopped, see `half_pieces`.
-pub fn drop_half_pieces(dir: &Path, ep: &str) {
-    for p in half_pieces(dir, ep) {
-        let _ = fs::remove_file(p);
-    }
 }
 
 /// Starts ani-cli downloading episode `ep` of `src` into `dir`; it says how far it got on
@@ -2036,7 +2022,9 @@ watch["time-pos"](nil, 30)
         files
             .iter()
             .for_each(|f| fs::write(dir.join(f), "").unwrap());
-        assert_eq!(half_pieces(&dir, "2"), [dir.join(files[0])]);
+        drop_half_pieces(&dir, "2");
+        let left = files.map(|f| dir.join(f).exists());
+        assert_eq!(left, [false, true, true, true, true, true, true]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -24,7 +24,8 @@ pub(crate) const SAY_LEFT: &str = "--term-status-msg=ani-hop-left ${=time-remain
 
 /// Flags prepended to mpv so `VO:`, `ani-hop-left …` and `Exiting... (End of file)` still print
 /// when stdout is piped and the user's `mpv.conf` sets `quiet`, `really-quiet`, `terminal=no`
-/// or `msg-level=all=no`. Placed first so user CLI flags still win.
+/// or `msg-level=all=no`. Placed first so user CLI flags still win. The first three, which
+/// have it print at all, are a trailer's too.
 pub(crate) const LOUD_MPV: [&str; 5] = [
     "--quiet=no",
     "--really-quiet=no",
@@ -474,12 +475,10 @@ fn trailer_command(m: &Media, url: &str) -> Command {
         .args([
             "--resume-playback=no",
             "--save-position-on-quit=no",
-            // stdout is piped: ensure VO: and ytdl_hook errors still print under a quiet mpv.conf
-            "--quiet=no",
-            "--really-quiet=no",
-            "--terminal=yes",
+            // stdout is piped: with these, VO: and ytdl_hook errors print under a quiet mpv.conf
             "--msg-level=cplayer=info,ytdl_hook=error",
         ])
+        .args(&LOUD_MPV[..3])
         .args(hwdec_unset().then_some(HWDEC))
         .arg("--")
         .arg(url);

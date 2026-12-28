@@ -583,9 +583,9 @@ enum Pick {
 
 impl Pick {
     /// The search, the provider title and which of the entries with it.
-    fn parts(self) -> (String, String, usize) {
+    fn parts(&self) -> (&str, &str, usize) {
         match self {
-            Pick::Nth(q, t, n) => (q, t, n),
+            Pick::Nth(q, t, n) => (q, t, *n),
             Pick::First(q, t) => (q, t, 1),
         }
     }
@@ -593,12 +593,9 @@ impl Pick {
     /// Whether `src` is this pick, the second of two equal titles too. A single hit shows no
     /// title, so it goes by its search, and is the only one there is.
     fn is(&self, src: &Source) -> bool {
-        let (q, t, n) = match self {
-            Pick::Nth(q, t, n) => (q, t, *n),
-            Pick::First(q, t) => (q, t, 1),
-        };
-        let single_hit = src.title == *q && src.nth == 1 && n == 1;
-        src.query == *q && (src.title == *t && src.nth == n || single_hit)
+        let (q, t, n) = self.parts();
+        let single_hit = src.title == q && src.nth == 1 && n == 1;
+        src.query == q && (src.title == t && src.nth == n || single_hit)
     }
 }
 
@@ -722,15 +719,17 @@ fn position(src: &Source, hits: &[String]) -> Option<usize> {
 }
 
 pub fn resolve(m: &Media) -> Result<Source, String> {
-    let saved = overrides().remove(&m.id.to_string()).map(Pick::parts);
+    let saved = overrides().remove(&m.id.to_string());
+    let saved = saved.as_ref().map(Pick::parts);
     // picked from ani-cli's own results: that very entry, unless "Change source…" chose another
     let picked = m.ani_cli.as_ref().filter(|_| saved.is_none());
     // the entry it most likely is: its episodes come with the search, and not from another
     // ani-cli that searches again. Of equal titles only the first can be asked for
     let likely = matched(m);
-    let likely: Vec<&str> = match (&saved, picked) {
+    let likely: Vec<&str> = match (saved, picked) {
         (Some((_, _, 2..)), _) | (None, Some(Source { nth: 2.., .. })) => Vec::new(),
-        (Some((_, title, _)), _) | (None, Some(Source { title, .. })) => vec![title],
+        (Some((_, title, _)), _) => vec![title],
+        (None, Some(at)) => vec![&at.title],
         (None, None) => likely.titles().map(String::as_str).collect(),
     };
     let likely: Vec<&str> = (likely.into_iter())
@@ -770,8 +769,8 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
         let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
         words.join(" ")
     };
-    let mut queries: Vec<String> = match &saved {
-        Some((q, ..)) => vec![q.clone()],
+    let mut queries: Vec<String> = match saved {
+        Some((q, ..)) => vec![q.to_string()],
         None if picked.is_some() => Vec::new(), // searched above
         None => (m.own_titles().cloned())
             .chain(m.title.romaji.as_ref().map(plain))
@@ -790,12 +789,11 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
         return Ok(Source::at(&query, &hits, 1, eps));
     }
     // the very entry picked, the second of two equal titles too
-    let exact = (saved.map(|(_, t, n)| (t, n))).or(picked.map(|at| (at.title.clone(), at.nth)));
-    let at = |(title, nth): (String, usize)| {
+    let at = |(_, title, nth): (&str, &str, usize)| {
         let same = hits.iter().enumerate().filter(|(_, h)| **h == title);
         same.map(|(i, _)| i).nth(nth.saturating_sub(1))
     };
-    let mut candidates = match exact.and_then(at) {
+    let mut candidates = match saved.and_then(at) {
         Some(pos) => vec![pos],
         None => best_matches(&matched(m), &hits),
     };
@@ -1350,10 +1348,8 @@ mod tests {
 
     #[test]
     fn a_pick_remembers_which_of_two_equal_titles() {
-        let mut old: HashMap<String, Pick> =
-            serde_json::from_str(r#"{"1": ["q", "HxH"]}"#).unwrap();
-        let first = old.remove("1").unwrap().parts();
-        assert_eq!(first, ("q".into(), "HxH".into(), 1));
+        let old: HashMap<String, Pick> = serde_json::from_str(r#"{"1": ["q", "HxH"]}"#).unwrap();
+        assert_eq!(old["1"].parts(), ("q", "HxH", 1));
         let hits: Vec<String> = ["HxH", "Fantasy", "HxH"].map(String::from).into();
         // an id no other test uses: the pick goes in the file they share
         Sources::default().choose(80_003, "q", &hits, 2).unwrap();

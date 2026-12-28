@@ -758,9 +758,7 @@ impl EpisodeLock {
     /// Deletes what a stopped episode got while it's still held, as another ani-hop may
     /// start it then, and the folder once it lets go, if that was all.
     fn discard(self) {
-        if ani::ours(&self.dir) {
-            ani::discard_parts(&self.dir, std::slice::from_ref(&self.ep));
-        }
+        ani::discard_parts(&self.dir, std::slice::from_ref(&self.ep));
         let dir = self.dir.clone();
         drop(self);
         let _ = ani::drop_if_empty(&dir);
