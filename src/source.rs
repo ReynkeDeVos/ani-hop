@@ -688,6 +688,8 @@ fn resolved_path() -> PathBuf {
 /// the provider's order shifts when new seasons show up. One search, not a full resolve.
 pub fn locate(m: &Media, src: &Source) -> Result<Source, String> {
     let (hits, eps) = search(&src.query)?;
+    // an empty list mustn't replace the one known
+    let eps = eps.filter(|eps| !eps.is_empty());
     // cached before `resolve` doubted a single hit of another length (86's 2nd season)
     if let Some(better) = eps.as_ref().and_then(|eps| recount(m, eps)) {
         return Ok(better);
@@ -1418,8 +1420,18 @@ mod tests {
                 nth: 1,
                 episodes: vec!["1".into(), "2".into()],
             };
+            let _ = fs::remove_file(&log);
             let now = locate(&show(11, "Alone", 3), &known).unwrap();
             assert_eq!(now.episodes, ["1", "2", "3"]);
+            assert_eq!(fs::read_to_string(&log).unwrap(), "q\n");
+            // none listed at all: the known ones stay
+            let empty = Source {
+                query: "Empty".into(),
+                title: "Empty".into(),
+                ..known.clone()
+            };
+            let now = locate(&show(12, "Empty", 3), &empty).unwrap();
+            assert_eq!(now.episodes, ["1", "2"]);
             // a search alone stays one
             let _ = fs::remove_file(&log);
             assert_eq!(search("q").unwrap(), (all.to_vec(), None));
@@ -1435,13 +1447,13 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$*" | sed 's/^\(-S [0-9]*\) .*/\1 q/; s/^[^-].*/q/' >> "$HOME/log"
 [ "$1" = Broken ] && more='8 B\377d\n9 Broken\n'
-if [ "$1" = -S ]; then n=$2; elif [ "$1" = Alone ]; then n=3; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
+if [ "$1" = -S ]; then n=$2; elif [ "$1" = Alone ]; then n=3; elif [ "$1" = Empty ]; then n=0; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
 case $n in
 '') echo 'Invalid anime selection' >&2; exit 1 ;;
 1 | 5) exit 0 ;;
 6) echo 'Episodes not released yet!' >&2; exit 1 ;;
 esac
-seq "$n" | rofi -sort -dmenu -i -p 'Select episode: ' -multi-select
+{{ [ "$n" = 0 ] || seq "$n"; }} | rofi -sort -dmenu -i -p 'Select episode: ' -multi-select
 exit 1
 "#,
             menu.collect::<String>()
