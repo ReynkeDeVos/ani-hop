@@ -319,9 +319,11 @@ fn probe(args: &[&str], titles: &str) -> Result<(Option<Asked>, Option<Ahead>), 
     let res = ani::output_within(&mut cli, ani::ANI_CLI_LIMIT);
     let take = |kind: &str| {
         let path = PathBuf::from(format!("{}{kind}", out.display()));
-        let text = fs::read_to_string(&path).ok();
+        let text = fs::read(&path).ok();
         let _ = fs::remove_file(&path);
-        text
+        // a broken letter in one title mustn't lose the search: what's left are the episodes of
+        // the entry picked, which would pass for a single hit's
+        text.map(|t| String::from_utf8_lossy(&t).into_owned())
     };
     let menu = |text: String| -> Asked {
         let mut lines = text.lines().map(str::to_string);
@@ -1418,6 +1420,9 @@ mod tests {
             assert_eq!(find(&show(8, "Same", 4)), once((1, 1, 1), "q\n"));
             save_override(9, "q", &all, 3).unwrap();
             assert_eq!(find(&show(9, "Other", 1)), once((4, 2, 4), "q\n-S 4 q\n"));
+            // a broken letter in another title changes nothing (some systems' grep and sed give
+            // up on it, which costs a second run)
+            assert_eq!(find(&show(10, "Broken", 9)).0, Ok((9, 1, 9)));
             // a search alone stays one
             let _ = fs::remove_file(&log);
             assert_eq!(search("q").unwrap(), (all.to_vec(), None));
@@ -1432,7 +1437,8 @@ mod tests {
         let stub = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" | sed 's/^\(-S [0-9]*\) .*/\1 q/; s/^[^-].*/q/' >> "$HOME/log"
-if [ "$1" = -S ]; then n=$2; else n=$(printf '{}' | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
+[ "$1" = Broken ] && more='8 B\377d\n9 Broken\n'
+if [ "$1" = -S ]; then n=$2; else n=$(printf "{}$more" | rofi -sort -dmenu -i -p 'Select anime: ' | cut -d ' ' -f 1); fi
 case $n in
 '') echo 'Invalid anime selection' >&2; exit 1 ;;
 1 | 5) exit 0 ;;
