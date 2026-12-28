@@ -319,9 +319,9 @@ fn probe(args: &[&str], titles: &str) -> Result<(Option<Asked>, Option<Ahead>), 
     let res = ani::output_within(&mut cli, ani::ANI_CLI_LIMIT);
     let take = |kind: &str| {
         let path = PathBuf::from(format!("{}{kind}", out.display()));
-        let text = fs::read_to_string(&path).ok()?;
+        let text = fs::read_to_string(&path).ok();
         let _ = fs::remove_file(&path);
-        Some(text)
+        text
     };
     let menu = |text: String| -> Asked {
         let mut lines = text.lines().map(str::to_string);
@@ -334,10 +334,13 @@ fn probe(args: &[&str], titles: &str) -> Result<(Option<Asked>, Option<Ahead>), 
         Some(((prompt, lines), i))
     });
     if let Some((search, i)) = picked {
-        // it doesn't ask for a single episode either. If it failed there, or took too long, the
-        // search still counts, and asking for the episodes again says why
-        let single = || (res.is_some_and(|r| r.status.success())).then(|| vec!["1".into()]);
-        let episodes = asked.map(|(_, eps)| eps).or_else(single);
+        // it doesn't ask for a single episode either. If it failed there, or was stopped for
+        // taking too long, maybe in the middle of the menu, the search still counts, and asking
+        // for the episodes again says why
+        let episodes = res.and_then(|r| match asked {
+            Some((_, eps)) => (!eps.is_empty()).then_some(eps),
+            None => r.status.success().then(|| vec!["1".into()]),
+        });
         return Ok((Some(search), episodes.map(|eps| (i, eps))));
     }
     let res = res.ok_or(ani::NO_ANSWER)?;
@@ -729,7 +732,7 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
         (None, None) => likely.titles().map(String::as_str).collect(),
     };
     let likely: Vec<&str> = (likely.into_iter())
-        .filter(|t| !t.is_empty() && !t.contains('\0'))
+        .filter(|t| !t.is_empty() && !t.contains(['\0', '\n']))
         .collect();
     let likely = likely.join("\n");
     let ahead = RefCell::new(None);
@@ -738,9 +741,12 @@ pub fn resolve(m: &Media) -> Result<Source, String> {
         ahead.replace(eps.map(|(index, eps)| (query.to_string(), index, eps)));
         Ok(hits)
     };
-    let episodes = |query: &str, index| match ahead.take() {
-        Some((q, i, eps)) if q == query && i == index => Ok(eps),
-        _ => episodes(query, index),
+    let episodes = |query: &str, index| {
+        let mut ahead = ahead.borrow_mut();
+        match ahead.take_if(|(q, i, _)| q == query && *i == index) {
+            Some((_, _, eps)) => Ok(eps),
+            None => episodes(query, index),
+        }
     };
     let mut found = None;
     if let Some(at) = picked {
