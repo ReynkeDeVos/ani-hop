@@ -5,7 +5,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       # Linux only: macOS has Homebrew
       forAll = nixpkgs.lib.genAttrs [
@@ -72,5 +72,14 @@
           };
         }
       );
+
+      # the same package and tests, unoptimized: pull requests build it in half the time
+      checks = forAll (system: {
+        default = self.packages.${system}.default.overrideAttrs (old: {
+          env = old.env // {
+            CARGO_PROFILE_RELEASE_OPT_LEVEL = "0";
+          };
+        });
+      });
     };
 }

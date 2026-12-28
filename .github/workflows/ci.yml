@@ -19,7 +19,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # mpv runs ani-hop's script with LuaJIT, and a test runs it the same way outside mpv
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y luajit
+        run: sudo apt-get install -y luajit || { sudo apt-get update && sudo apt-get install -y luajit; }
       - run: cargo test --locked
 
   # The release archives ship THIRD-PARTY-LICENSES.md, so it has to match Cargo.lock.
@@ -39,7 +39,7 @@ jobs:
         run: git diff --exit-code THIRD-PARTY-LICENSES.md || { echo "Run the command from about.toml and commit THIRD-PARTY-LICENSES.md"; exit 1; }
 
   # The flake (Linux only) builds ani-hop and runs its tests in Nix's sandbox, against
-  # nixpkgs' tools.
+  # nixpkgs' tools. Pull requests build it unoptimized, main as users get it.
   nix:
     runs-on: ubuntu-24.04
     steps:
@@ -47,5 +47,5 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
-      - run: nix build -L
+      - run: nix build -L ${{ github.event_name == 'pull_request' && '.#checks.x86_64-linux.default' || '' }}
       - run: ./result/bin/ani-hop --version
