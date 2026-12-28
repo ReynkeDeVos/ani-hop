@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.14.0 – 2026-12-28
+
+### Changed
+
+- Opening a show finds its source and episodes about a third sooner (0.35 seconds on a normal connection). ani-hop now searches the provider once instead of twice, unless none of the show's titles matches exactly.
+- Very long lists draw as fast as short ones. With 2,000 shows, a frame takes 0.65 ms instead of 9.6.
+- A poster that failed to load is tried again after a minute. Before, it stayed away until a restart.
+
+### Fixed
+
+- If a list failed to load while you were asked to mark an episode watched, the question went away with it, and your progress wasn't saved. Now it stays.
+- Playing a show and changing its list status while its source was still being looked up played nothing, or started much later. Now it plays once the status is saved.
+- ani-hop no longer freezes when AniList answers while a download waits for a sleeping disk or NAS.
+- Pasting text while Continue waits for AniList stops it, as any key does.
+- A search with special characters (such as "JoJo’s") no longer looks as if there were no shows when half of it failed.
+- When the only show the provider finds has a new last episode, ani-hop knows it's the last one right away.
+- If the download folder can't be reset, ani-hop says why instead of claiming it was.
+- A download with almost an hour to go says "1h 0m left", not "60m left".
+- When AniList asks for two pauses at once, ani-hop waits out the longer one.
+
 ## 0.13.0 – 2026-11-26
 
 ### Added
