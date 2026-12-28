@@ -114,11 +114,6 @@ impl Load {
     }
 }
 
-/// A cover that didn't load: tried again in a minute, as the connection may be back by then.
-fn failed() -> Cover {
-    Cover::Failed(Instant::now() + Duration::from_secs(60))
-}
-
 /// The posters of the shows on screen and just below: loading, held by the terminal, or
 /// failed (the cover's color stands in).
 pub struct Posters<T: Terminal = Tty> {
@@ -174,9 +169,9 @@ impl<T: Terminal> Posters<T> {
         }
         // nobody would read (and delete) the pixel files; the cover color stands in
         if self.off {
-            self.covers.insert(m.id, failed());
             return None;
         }
+        let url = m.cover_image.extra_large.clone()?;
         // shortcut: the terminal keeps ~3 MB per poster; past 60 they all go and reload from
         // the disk cache in ms
         if self.covers.len() > 60 {
@@ -185,10 +180,6 @@ impl<T: Terminal> Posters<T> {
         if let Some(Cover::Ready(_, p)) = self.covers.get(&m.id) {
             self.term.delete(p.id); // resized: the old one is never drawn again
         }
-        let Some(url) = m.cover_image.extra_large.clone() else {
-            self.covers.insert(m.id, failed());
-            return None;
-        };
         self.covers.insert(m.id, Cover::Loading(key));
         Some(Load { id: m.id, url, key })
     }
@@ -209,7 +200,11 @@ impl<T: Terminal> Posters<T> {
                 self.covers.insert(id, Cover::Ready(key, poster));
             }
             Ok((file, ..)) => _ = fs::remove_file(file), // stale, never sent
-            Err(_) if wanted => _ = self.covers.insert(id, failed()),
+            // the connection may be back in a minute
+            Err(_) if wanted => {
+                let until = Instant::now() + Duration::from_secs(60);
+                self.covers.insert(id, Cover::Failed(until));
+            }
             Err(_) => {}
         }
     }

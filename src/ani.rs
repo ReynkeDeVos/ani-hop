@@ -356,12 +356,8 @@ pub fn default_root() -> PathBuf {
 pub fn set_download_root(dir: &str) -> Result<PathBuf, String> {
     let dir = dir.trim();
     if dir.is_empty() {
-        return match fs::remove_file(root_path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {e}", tilde(&root_path())))
-            }
-            _ => Ok(default_root()),
-        };
+        remove(&root_path()).map_err(|e| format!("{}: {e}", tilde(&root_path())))?;
+        return Ok(default_root());
     }
     let path = match dir.strip_prefix("~") {
         Some("") => home(),

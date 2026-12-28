@@ -411,6 +411,29 @@ fn backoff(
     }
 }
 
+/// What `browse` finds for `query`, then for it `folded`: AniList finds no original "Pokémon"
+/// for "Pokémon", nor anything for "JoJo’s", but folding loses some as typed ("Sōsō no Furīren"
+/// finds Frieren, "Soso no Furiren" nothing).
+fn matches(
+    query: &str,
+    mut browse: impl FnMut(&str) -> Result<Vec<Media>, String>,
+) -> Result<Vec<Media>, String> {
+    let mut shows = browse(query)?;
+    let folded = folded(query);
+    if folded != query {
+        match browse(&folded) {
+            Ok(mut more) => {
+                more.retain(|m| shows.iter().all(|s| s.id != m.id));
+                shows.extend(more);
+            }
+            // not "no shows": the search that may have found some failed
+            Err(e) if shows.is_empty() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(shows)
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub token: Option<String>,
@@ -492,26 +515,9 @@ impl Client {
         parsed(&d["Page"]["media"])
     }
 
-    /// AniList's best matches for `query`, then the ones for it `folded`: AniList finds no
-    /// original "Pokémon" for "Pokémon", nor anything for "JoJo’s", but folding loses some as
-    /// typed ("Sōsō no Furīren" finds Frieren, "Soso no Furiren" nothing).
+    /// AniList's best matches for `query`, then the ones for it `folded`, see `matches`.
     pub fn search(&self, query: &str, page: u32) -> Result<Vec<Media>, String> {
-        let mut shows = self.browse("SEARCH_MATCH", Some(query), page)?;
-        let folded = folded(query);
-        if folded != query {
-            match self.browse("SEARCH_MATCH", Some(&folded), page) {
-                Ok(more) => {
-                    let new: Vec<Media> = (more.into_iter())
-                        .filter(|m| shows.iter().all(|s| s.id != m.id))
-                        .collect();
-                    shows.extend(new);
-                }
-                // not "nothing found": it wasn't asked for all of it
-                Err(e) if shows.is_empty() => return Err(e),
-                Err(_) => {}
-            }
-        }
-        Ok(shows)
+        matches(query, |q| self.browse("SEARCH_MATCH", Some(q), page))
     }
 
     /// The shows with these AniList ids as AniList has them now: their list entries too, so
@@ -765,6 +771,30 @@ mod tests {
         for same in ["葬送のフリーレン", "HUNTER×HUNTER", "Re:Zero"] {
             assert_eq!(folded(same), same);
         }
+    }
+
+    #[test]
+    fn a_failed_second_search_is_no_empty_result() {
+        let show = |id| super::Media {
+            id,
+            ..Default::default()
+        };
+        let ids = |query: &str, first: &[u64], second: Result<&[u64], String>| {
+            let mut answers = vec![second, Ok(first)];
+            let found = super::matches(query, |_| {
+                let ids = answers.pop().unwrap()?;
+                Ok(ids.iter().map(|id| show(*id)).collect())
+            });
+            found.map(|shows| shows.iter().map(|m| m.id).collect::<Vec<_>>())
+        };
+        let offline = || Err("Can't reach AniList".to_string());
+        assert_eq!(ids("Pokémon", &[1, 2], Ok(&[2, 3])), Ok(vec![1, 2, 3]));
+        assert_eq!(ids("Pokémon", &[1], offline()), Ok(vec![1]));
+        assert_eq!(
+            ids("JoJo’s", &[], offline()).unwrap_err(),
+            "Can't reach AniList"
+        );
+        assert_eq!(ids("Naruto", &[], offline()), Ok(vec![]), "asked once");
     }
 
     #[test]
