@@ -5,7 +5,7 @@ use crate::preview::{self, Shown};
 use crate::{App, DeleteTarget, EpMode, Input, PIN_REDIRECT, Pending, ShowRow, View, ani};
 use ratatui::prelude::*;
 use ratatui::widgets::{
-    Block, BorderType, Clear, HighlightSpacing, List, ListItem, Paragraph, Wrap,
+    Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap,
 };
 
 // ANSI colors on purpose: they follow the terminal (and Omarchy) theme.
@@ -449,7 +449,14 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
         View::Shows(..) | View::Sources(..) | View::Main
     );
     let selected = m.state.selected();
+    // no rows, or no room for one
+    if m.matches.is_empty() || list_area.is_empty() {
+        return;
+    }
+    let (first, mut near) = near_view(&m.state, m.matches.len(), list_area.height as usize);
     let rows: Vec<ListItem> = (m.matches.iter().enumerate())
+        .skip(first)
+        .take(list_area.height as usize * 2)
         .map(|(k, (i, hits))| {
             let item = &m.items[*i];
             let mark = match (m.marked.contains(i), item.done) {
@@ -557,7 +564,24 @@ fn menu(app: &mut App, f: &mut Frame, area: Rect) {
     let list = List::new(rows)
         .highlight_symbol(Line::styled("▌", ACCENT))
         .highlight_spacing(HighlightSpacing::Always);
-    f.render_stateful_widget(list, list_area, &mut screen.menu.state);
+    f.render_stateful_widget(list, list_area, &mut near);
+    *screen.menu.state.offset_mut() = first + near.offset();
+}
+
+/// Where a list of `len` rows can start in `height` lines, and its state counted from there, so
+/// only the rows near the view are built: a big list has thousands, and every key redraws it.
+/// How far it scrolls is still ratatui's to say, as a row with a rule under it takes two lines.
+/// It ends with the cursor in view, so it starts at most `height` rows before it and
+/// `height * 2` rows are always enough.
+fn near_view(state: &ListState, len: usize, height: usize) -> (usize, ListState) {
+    let last = len.saturating_sub(1);
+    let offset = state.offset().min(last);
+    let selected = state.selected().map(|s| s.min(last));
+    let first = selected.map_or(offset, |s| {
+        offset.max((s + 1).saturating_sub(height)).min(s)
+    });
+    let near = ListState::default().with_selected(selected.map(|s| s - first));
+    (first, near)
 }
 
 /// `s` without its last " · " parts, as many as it takes to fit `room` columns.
@@ -1176,6 +1200,36 @@ mod tests {
         // and questions whose preview lists what they act on
         assert!(!widens(&View::Confirm(Pending::Delete(Vec::new()))));
         assert!(widens(&View::Confirm(Pending::Remove(Media::default()))));
+    }
+
+    #[test]
+    fn rows_near_the_view_draw_as_the_whole_list() {
+        const LEN: usize = 60;
+        // every third row has a rule under it
+        let row = |i: usize| ListItem::new(format!("{i}{}", ["\n──", "", ""][i % 3]));
+        for height in 1..12 {
+            let area = Rect::new(0, 0, 6, height);
+            let (mut whole, mut near) = (ListState::default(), ListState::default());
+            // down, up, pages, jumps and the ends, each from where the last one scrolled to
+            let mut walk: Vec<_> = (0..LEN).chain((0..LEN).rev()).map(Some).collect();
+            walk.extend([9, 18, 27, 59, 50, 41, 0, 59, 0, 30, 31, 29, 58, LEN].map(Some));
+            // the last one is past the end, and then there is no cursor
+            walk.push(None);
+            for s in walk {
+                let (mut want, mut got) = (Buffer::empty(area), Buffer::empty(area));
+                whole.select(s);
+                let list = List::new((0..LEN).map(row)).highlight_symbol(">");
+                StatefulWidget::render(list, area, &mut want, &mut whole);
+
+                near.select(s);
+                let (first, mut state) = near_view(&near, LEN, height as usize);
+                let rows = (first..LEN).take(height as usize * 2).map(row);
+                let list = List::new(rows).highlight_symbol(">");
+                StatefulWidget::render(list, area, &mut got, &mut state);
+                *near.offset_mut() = first + state.offset();
+                assert_eq!(got, want, "row {s:?} in {height} lines");
+            }
+        }
     }
 
     #[test]
