@@ -50,12 +50,6 @@ arch_install() {
 
 get() { curl -fsSL --retry 3 -o "$tmp/$2" "$1" || die "could not download $1"; }
 
-drop() {
-	[ -e "$1" ] || return 0
-	rm -f "$1"
-	say "Removed $1, the system's copy is used instead"
-}
-
 # The last step is a rename inside the target dir, so a failed download never leaves half
 # a file behind and a running ani-hop can be replaced.
 place() {
@@ -118,7 +112,10 @@ main() {
 			# an older /usr/bin/ani-hop left by a failed install mustn't replace a newer copy of ours
 			if arch_install "$helper" -S --needed ani-hop-bin && [ -x /usr/bin/ani-hop ]; then
 				hop=/usr/bin/ani-hop
-				drop "$BIN/ani-hop"
+				if [ -e "$BIN/ani-hop" ]; then
+					rm -f "$BIN/ani-hop"
+					say "Removed $BIN/ani-hop, the system's copy is used instead"
+				fi
 			else
 				warn "the AUR install failed, so ani-hop comes from the release"
 			fi

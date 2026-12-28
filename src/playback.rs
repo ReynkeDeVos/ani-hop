@@ -200,16 +200,14 @@ pub enum AfterEpisode {
     LastEpisode {
         mark: Option<Mark>,
     },
-    /// ask whether to mark this episode watched
-    AskWatched(String),
-    /// what this episode counts toward isn't known yet
-    HoldForParts(String),
+    /// ask whether to mark this episode watched, once it's known what it counts toward
+    AskWatched,
     Nothing,
 }
 
 impl EpisodeEnd {
     /// Pure post-episode policy: whether to record Continue, save quietly and autoplay, ask to
-    /// mark watched, wait for AniList parts, or report a failure.
+    /// mark watched, or report a failure.
     pub fn decide(
         &self,
         same_login: bool,
@@ -224,7 +222,7 @@ impl EpisodeEnd {
         let autoplay = self.latest && same_login && autoplay_on;
         let after = match &self.res {
             Err(error) => AfterEpisode::Failed(error.clone()),
-            Ok(_) if ours && !counted => AfterEpisode::HoldForParts(self.ep.clone()),
+            Ok(_) if ours && !counted => AfterEpisode::AskWatched,
             Ok(true) if autoplay => {
                 let mark = progress.unwatched(&self.ep).filter(|_| ours);
                 // a recap like 4.5 saves 4, and an extra after the last episode the last:
@@ -233,15 +231,13 @@ impl EpisodeEnd {
                 let mut after = episodes.iter().skip_while(|e| **e != self.ep);
                 match (mark, after.nth(1).cloned()) {
                     (Some(mark), _) if !(mark.only_this() && as_is(&mark)) => {
-                        AfterEpisode::AskWatched(self.ep.clone())
+                        AfterEpisode::AskWatched
                     }
                     (mark, Some(next)) => AfterEpisode::Autoplay { next, mark },
                     (mark, None) => AfterEpisode::LastEpisode { mark },
                 }
             }
-            Ok(_) if ours && progress.unwatched(&self.ep).is_some() => {
-                AfterEpisode::AskWatched(self.ep.clone())
-            }
+            Ok(_) if ours && progress.unwatched(&self.ep).is_some() => AfterEpisode::AskWatched,
             Ok(_) => AfterEpisode::Nothing,
         };
         Decision {
@@ -885,7 +881,7 @@ mod tests {
         };
         // closed early: asks, even with autoplay on
         let d = end("4", true, false, Ok(false)).decide(true, true, true, true, &progress, &eps);
-        assert!(d.record_played.is_none() && matches!(d.after, AfterEpisode::AskWatched { .. }));
+        assert!(d.record_played.is_none() && matches!(d.after, AfterEpisode::AskWatched));
         // played to end with autoplay: quietly marks 4 and autoplays 5
         let d = end("4", true, true, Ok(true)).decide(true, true, true, true, &progress, &eps);
         assert!(d.record_played.is_some());
@@ -895,10 +891,10 @@ mod tests {
         ));
         // earlier player that ended after another started: asks instead of autoplaying over it
         let d = end("4", false, false, Ok(true)).decide(true, true, true, true, &progress, &eps);
-        assert!(matches!(d.after, AfterEpisode::AskWatched { .. }));
+        assert!(matches!(d.after, AfterEpisode::AskWatched));
         // skipping episodes (ep 6 from progress 3): asks, no autoplay
         let d = end("6", true, false, Ok(true)).decide(true, true, true, true, &progress, &eps);
-        assert!(matches!(d.after, AfterEpisode::AskWatched { .. }));
+        assert!(matches!(d.after, AfterEpisode::AskWatched));
         // recap 4.5 would mark 4: asks, no autoplay
         let mut with_recap = eps.clone();
         with_recap.insert(4, "4.5".into());
@@ -910,7 +906,7 @@ mod tests {
             &progress,
             &with_recap,
         );
-        assert!(matches!(d.after, AfterEpisode::AskWatched { .. }));
+        assert!(matches!(d.after, AfterEpisode::AskWatched));
         // last episode out with autoplay: saves quietly and reports LastEpisode
         let mut at_11 = m.clone();
         at_11.media_list_entry.as_mut().unwrap().progress = 11;
@@ -928,9 +924,9 @@ mod tests {
             d.after,
             AfterEpisode::LastEpisode { mark: Some(_), .. }
         ));
-        // uncounted episode past show's count: holds for parts
+        // uncounted episode past show's count: asked once its parts are known
         let d = end("13", true, false, Ok(true)).decide(true, true, true, false, &progress, &eps);
-        assert!(matches!(d.after, AfterEpisode::HoldForParts { .. }));
+        assert!(matches!(d.after, AfterEpisode::AskWatched));
         // logged out with autoplay: still autoplays without saving a mark
         let d = end("4", true, true, Ok(true)).decide(true, false, true, true, &progress, &eps);
         assert!(d.record_played.is_none());

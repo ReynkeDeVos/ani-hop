@@ -111,9 +111,7 @@ pub struct Airing {
 impl Airing {
     /// Seconds until it airs at `now` (seconds since 1970); None once it has, or if unknown.
     pub fn left(&self, now: i64) -> Option<i64> {
-        (self.airing_at > 0)
-            .then(|| self.airing_at - now)
-            .filter(|s| *s > 0)
+        Some(self.airing_at - now).filter(|s| *s > 0)
     }
 }
 

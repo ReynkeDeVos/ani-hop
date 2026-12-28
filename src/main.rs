@@ -219,7 +219,6 @@ enum Related {
 }
 
 enum Msg {
-    /// a list's refreshed shows
     /// a list's shows; for a search, also what found them, as a typo was spelled again
     Shows(
         u64,
@@ -403,7 +402,6 @@ fn main() -> std::io::Result<()> {
         restore(info);
     }));
     execute!(std::io::stdout(), EnableBracketedPaste)?;
-    // Kitty graphics only (Kitty and Ghostty); the query is just for font size and o=z support.
 
     let mut app = App::new();
     // every way out stops the download, panics too: a left-behind ani-cli would finish the
@@ -1012,8 +1010,8 @@ impl App {
                 return;
             }
             // ffmpeg can't go on from what it got, so pausing loses that, and asks like stopping
-            Action::Pause(ep, Some(which)) => {
-                let title = format!("Pause downloads? {which} starts over when resumed");
+            Action::Pause(ep, true) => {
+                let title = format!("Pause downloads? Episode {ep} starts over when resumed");
                 self.push(title, View::Confirm(Pending::Pause(m, ep.clone())));
                 return;
             }
@@ -1046,7 +1044,7 @@ impl App {
             }
             // the one it was offered for; one that started since may be ffmpeg's, whose pause
             // asks first
-            Action::Pause(ep, None) => {
+            Action::Pause(ep, false) => {
                 if self.downloads.pause(m.id, &ep) {
                     self.toast(PAUSED, false);
                 }
@@ -1185,12 +1183,11 @@ impl App {
 
     /// Rebuilds the visible menu from current state (keeps query and cursor).
     fn rebuild(&mut self) {
-        let downloaded = self.downloaded.clone();
-        if let View::Shows(list) = &mut self.top().view
+        if let View::Shows(list) = &mut self.stack.last_mut().unwrap().view
             && list.is_local()
-            && let Some(shows) = downloaded
+            && let Some(shows) = &self.downloaded
         {
-            list.scanned(shows);
+            list.scanned(shows.clone());
         }
         let top = self.screen();
         let items = self.items(&top.view);
@@ -2874,9 +2871,7 @@ impl App {
                             self.next_after(Some((show.id, ep)));
                             self.toast(text, false);
                         }
-                        AfterEpisode::AskWatched(ep) | AfterEpisode::HoldForParts(ep) => {
-                            self.ask_watched(show, ep);
-                        }
+                        AfterEpisode::AskWatched => self.ask_watched(show, ep),
                         AfterEpisode::Nothing => {}
                     }
                 }

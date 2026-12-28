@@ -38,9 +38,9 @@ pub enum Action {
     Stop(Vec<String>),
     /// asks first, with their files
     Delete(Vec<(String, PathBuf)>),
-    /// holds downloads while episode `.0` downloads; ffmpeg's starts over, which asks first and
-    /// says which ("Episode 3")
-    Pause(String, Option<String>),
+    /// holds downloads while episode `.0` downloads; ffmpeg's starts over (`.1`), which asks
+    /// first
+    Pause(String, bool),
     Resume,
 }
 
@@ -222,14 +222,9 @@ impl<'a> ShowDownloads<'a> {
         !self.queue.paused && self.row().is_some_and(|(now, _)| now == ep)
     }
 
-    /// The episode downloading, or held, when ffmpeg has it, which can't go on from what it
-    /// got: "Episode 3", or "Show E3" when it's another show's.
-    fn restarts(&self) -> Option<String> {
-        let n = self.queue.now.as_ref().filter(|n| !n.resumes)?;
-        Some(match n.id == self.show.id {
-            true => format!("Episode {}", n.ep),
-            false => n.label.clone(),
-        })
+    /// Whether ffmpeg has the episode downloading, or held: it can't go on from what it got.
+    fn restarts(&self) -> bool {
+        self.queue.now.as_ref().is_some_and(|n| !n.resumes)
     }
 
     /// Whether enter on `stop` (queued episodes) is about pausing or resuming downloads: on
@@ -295,7 +290,8 @@ impl<'a> ShowDownloads<'a> {
     /// What enter does with `eps`, for the footer: none when nothing.
     pub fn verb(&self, eps: &[String]) -> Option<&'static str> {
         Some(match self.action(eps, None) {
-            Action::Nothing(_) => return None,
+            // pausing and resuming are only ever chosen
+            Action::Nothing(_) | Action::Pause(..) | Action::Resume => return None,
             Action::Choose if self.holds(&self.split(eps).1) => match self.queue.paused {
                 true => "resume…",
                 false => "pause…",
@@ -304,8 +300,6 @@ impl<'a> ShowDownloads<'a> {
             Action::Download(_) => "download",
             Action::Stop(_) => "stop",
             Action::Delete(_) => "delete",
-            Action::Pause(..) => "pause",
-            Action::Resume => "resume",
         })
     }
 
@@ -315,7 +309,10 @@ impl<'a> ShowDownloads<'a> {
         let mut v = Vec::new();
         // under the cursor, so → twice only pauses, and → twice again resumes
         if self.holds(&stop) {
-            let over = self.restarts().map_or("", |_| "from the start");
+            let over = match self.restarts() {
+                true => "from the start",
+                false => "",
+            };
             v.push(match self.queue.paused {
                 true => Item::new("resume", "▶  Resume downloads", over),
                 false => Item::new("pause", "‖  Pause downloads", ""),
@@ -495,16 +492,15 @@ mod tests {
         assert_eq!(keys, ["pause", "stop"]);
         assert_eq!(
             dl.action(&s(&["2"]), Some("pause")),
-            Action::Pause("2".into(), None)
+            Action::Pause("2".into(), false)
         );
         assert!(dl.downloading("2") && !dl.downloading("1"));
         assert_eq!(dl.row(), Some(("2".into(), "↓ 45% · 2m left".into())));
         // ffmpeg's starts over, so pausing asks first
         let dl = standing(&m, Some(("2", false)), false);
-        let restarts = Some("Episode 2".into());
         assert_eq!(
             dl.action(&s(&["2"]), Some("pause")),
-            Action::Pause("2".into(), restarts)
+            Action::Pause("2".into(), true)
         );
         // paused: any queued one resumes them, and says how far it got
         let dl = standing(&m, Some(("2", true)), true);
